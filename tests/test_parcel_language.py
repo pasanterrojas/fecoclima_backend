@@ -3,9 +3,9 @@ from app.services.widget_text import compact_widget_result
 
 
 def test_synthesis_explains_the_parcel_and_actions_without_jargon_in_both_views():
-    for mode in ('producer', 'technical'):
+    for mode in ('producer',):
         prompt = parcel_language_instruction(mode, 'ORCHESTRATOR')
-        assert '180 a 320 palabras' in prompt
+        assert '80 a 130 palabras' in prompt
         assert '«Qué está pasando»' in prompt and '«Qué aporta la imagen»' in prompt
         assert '«Qué hacer ahora»' in prompt
         assert 'no activaron una alerta' in prompt
@@ -56,3 +56,12 @@ def test_chat_payload_keeps_photo_history_and_question_without_forcing_report():
     assert messages[-1]['content'][1]['image_url']['url'] == 'data:image/jpeg;base64,example'
     assert 'Así está mi cultivo' in messages[-1]['content'][0]['text']
     assert 'con subtítulos' not in messages[-1]['content'][0]['text']
+
+
+def test_technical_mode_is_independent_from_producer_simplification():
+    from app.services.parcel_language import producer_voice_instruction
+    for purpose in ('ORCHESTRATOR', 'PHENOLOGY_ANALYSIS', 'SATELLITE_ANALYSIS'):
+        assert producer_voice_instruction('technical', purpose) == ''
+    prompt = parcel_language_instruction('technical', 'PHENOLOGY_ANALYSIS')
+    assert 'valores, unidades' in prompt
+    assert 'sin aplicar la simplificación' in prompt

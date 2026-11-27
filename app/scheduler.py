@@ -51,24 +51,24 @@ async def schedule_station_jobs() -> None:
                     priority=80,
                 )
                 scheduled += int(job is not None)
-            # Satellite processing is geometry-driven. A station with a valid
-            # Polygon/MultiPolygon must be scheduled even when no centroid was
-            # entered, while coordinate-only stations keep the radius fallback.
+    logger.info("scheduled_station_jobs", stations=len(stations), jobs=scheduled)
+
+
+async def schedule_satellite_jobs() -> None:
+    """Satellite cadence is independent of the frequent weather sync."""
+    async with AsyncSessionLocal() as db:
+        stations = list((await db.scalars(select(Station).where(
+            Station.active.is_(True), Station.deleted_at.is_(None),
+        ))).all())
+        for station in stations:
             if station.influence_geojson is not None or (
                 station.latitude is not None and station.longitude is not None
             ):
-                satellite_job = await enqueue_unique(
-                    db,
-                    "SATELLITE_SYNC",
-                    {"station_id": str(station.id)},
-                    priority=120,
-                )
-                scheduled += int(satellite_job is not None)
+                await enqueue_unique(db, "SATELLITE_SYNC", {"station_id": str(station.id)}, priority=120)
         plots = list((await db.scalars(select(Plot).where(Plot.active.is_(True),
                       Plot.deleted_at.is_(None), Plot.geojson.is_not(None), Plot.crop_id.is_not(None)))).all())
         for plot in plots:
             await enqueue_unique(db, "PLOT_SATELLITE_SYNC", {"plot_id": str(plot.id)}, priority=125)
-    logger.info("scheduled_station_jobs", stations=len(stations), jobs=scheduled)
 
 
 async def schedule_plot_alerts() -> None:
@@ -143,6 +143,11 @@ async def main() -> None:
         max_instances=1,
         coalesce=True,
         next_run_time=datetime.now(UTC) + timedelta(seconds=10),
+    )
+    scheduler.add_job(
+        schedule_satellite_jobs, "interval", hours=settings.satellite_refresh_hours,
+        max_instances=1, coalesce=True,
+        next_run_time=datetime.now(UTC) + timedelta(seconds=20),
     )
     scheduler.add_job(schedule_cleanup, "cron", hour=3, minute=20, max_instances=1, coalesce=True)
     scheduler.add_job(

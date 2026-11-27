@@ -102,9 +102,24 @@ async def sync_fecoclima_station(db: AsyncSession, station_id, date_from: date, 
     log = IntegrationLog(station_id=station.id, operation="FECOCLIMA_SYNC", status="RUNNING", started_at=started)
     db.add(log)
     await db.commit()
+    source_signature = (station.external_guid, station.endpoint_url, station.timezone,
+                        (station.integration_config or {}).get('reading_field_mapping'))
     try:
-        readings = await FecoclimaAdapter(endpoint_url=station.endpoint_url).fetch_range(station.external_guid, date_from, date_to, timezone=station.timezone or "America/Asuncion")
+        readings = await FecoclimaAdapter(endpoint_url=station.endpoint_url).fetch_range(station.external_guid, date_from, date_to, timezone=station.timezone or "America/Asuncion", field_mapping=(station.integration_config or {}).get("reading_field_mapping"))
+        station = await db.scalar(select(Station).where(Station.id == station.id).with_for_update().execution_options(populate_existing=True))
+        if source_signature != (station.external_guid, station.endpoint_url, station.timezone,
+                                (station.integration_config or {}).get('reading_field_mapping')):
+            raise RuntimeError('La configuración de la fuente cambió durante la consulta; repita la sincronización.')
         created, updated = await upsert_readings(db, station.id, readings)
+        station = await db.scalar(select(Station).where(Station.id == station.id).with_for_update().execution_options(populate_existing=True))
+        from app.services.station_capabilities import build_capabilities, PROFILE_KEY
+        previous_profile = (station.integration_config or {}).get(PROFILE_KEY) or {}
+        last_batch = max((row['sampled_at'] for row in readings), default=None)
+        from app.services.station_capabilities import instant
+        previous_last = instant(previous_profile.get('latest_sample_at'))
+        unchanged = source_signature == (station.external_guid, station.endpoint_url, station.timezone, (station.integration_config or {}).get('reading_field_mapping'))
+        if unchanged and last_batch and (not previous_last or last_batch >= previous_last):
+            station.integration_config = {**(station.integration_config or {}), PROFILE_KEY: build_capabilities(station, readings, mapping_ready=True)}
         station.last_synced_at = datetime.now(UTC)
         log.status = "COMPLETED"
         log.records_received = len(readings)
@@ -191,7 +206,12 @@ def condition_readings_frame(readings: list[WeatherReading], station: Station) -
         [{column: getattr(row, column) for column in columns} for row in readings], columns=columns
     )
 
+    config = getattr(station, 'integration_config', None) or {}
+    inventory = (config.get('sensor_inventory') or {}).get('sensors') or {}
+    pending = (config.get('sensor_capabilities_audit') or {}).get('mapping_pending_fields') or []
     for column in columns:
+        if inventory.get(column) in {'not_installed', 'not_integrated'} or column in pending:
+            frame[column] = np.nan
         frame[column] = pd.to_numeric(frame[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
         bounds = VALID_RANGES.get(column)
         if column == "soil_moisture_pct" and effective_soil_moisture_unit(station) == "%":
@@ -204,6 +224,7 @@ def condition_readings_frame(readings: list[WeatherReading], station: Station) -
 def summarize_readings_for_conditions(
     readings: list[WeatherReading],
     station: Station,
+    *, window_start: datetime | None = None, baseline=None,
 ) -> dict[str, float | None]:
     """Aggregate the exact rolling dashboard window for visual comparisons.
 
@@ -233,10 +254,11 @@ def summarize_readings_for_conditions(
         value = pd.to_numeric(frame[column], errors="coerce").sum(min_count=1)
         return None if pd.isna(value) else round(float(value), 3)
 
+    from app.services.water_counters import water_total
     return {
         "temperature_avg_c": mean("temperature_c"),
         "humidity_avg_pct": mean("humidity_pct"),
-        "rain_sum_mm": total("rain_mm"),
+        "rain_sum_mm": water_total(readings, station, "rain_mm", window_start=window_start, baseline=baseline),
         "soil_temperature_avg_c": mean("soil_temperature_c"),
         "soil_moisture_avg_pct": mean("soil_moisture_pct"),
         "leaf_wetness_hours": _leaf_wetness_hours(
@@ -245,7 +267,7 @@ def summarize_readings_for_conditions(
             station.expected_interval_minutes,
         ),
         "solar_sum_wm2_samples": total("solar_wm2"),
-        "evapotranspiration_sum_mm": total("evapotranspiration_mm"),
+        "evapotranspiration_sum_mm": water_total(readings, station, "evapotranspiration_mm", window_start=window_start, baseline=baseline),
     }
 
 
@@ -263,16 +285,17 @@ async def aggregate_station_day(db: AsyncSession, station: Station, summary_date
     else:
         expected = max(1, round(24 * 60 / interval_minutes))
     if rows:
+        from app.services.water_counters import water_total
         frame = condition_readings_frame(rows, station)
         values = {
             "temperature_avg_c": frame.temperature_c.mean(skipna=True),
             "humidity_avg_pct": frame.humidity_pct.mean(skipna=True),
-            "rain_sum_mm": frame.rain_mm.sum(min_count=1),
+            "rain_sum_mm": water_total(rows, station, "rain_mm"),
             "soil_temperature_avg_c": frame.soil_temperature_c.mean(skipna=True),
             "soil_moisture_avg_pct": frame.soil_moisture_pct.mean(skipna=True),
             "leaf_wetness_hours": _leaf_wetness_hours(frame.leaf_sensor_value, effective_leaf_sensor_config(station), station.expected_interval_minutes),
             "solar_sum_wm2_samples": frame.solar_wm2.sum(min_count=1),
-            "evapotranspiration_sum_mm": frame.evapotranspiration_mm.sum(min_count=1),
+            "evapotranspiration_sum_mm": water_total(rows, station, "evapotranspiration_mm"),
         }
         values = {key: None if pd.isna(value) else round(float(value), 3) for key, value in values.items()}
         outliers = sum(len(row.quality_flags or []) for row in rows)
@@ -538,6 +561,14 @@ async def evaluate_alert_for_day(
         alert_configuration=rule.configuration,
         observed_units=soil_rule_units(effective_soil_moisture_unit(station)),
     )
+    from app.services.sensor_contingency import with_sensor_contingency
+    from app.services.station_capabilities import annotate_conditions, capability_summary
+    unit_mismatch = any(item.get('missing_reason') == 'incompatible_unit' for item in result.get('conditions') or [])
+    if summary.completeness_pct >= 80 and stage and not unit_mismatch:
+        result = with_sensor_contingency(result, values=soil_rule_values(values, effective_soil_moisture_unit(station)),
+            stage_code=stage, diseases=disease_rules, configuration=rule.configuration,
+            observed_units=soil_rule_units(effective_soil_moisture_unit(station)))
+    result = annotate_conditions(result, capability_summary(station), variables={spec.key: spec.variable for spec in specs})
     existing = await db.scalar(
         select(AlertEvaluation).where(
             AlertEvaluation.station_id == station_id,

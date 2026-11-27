@@ -18,8 +18,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.models import Plot, SatelliteObservation
 from app.services.geospatial import sync_plot_influences
+from app.services.satellite_errors import provider_failure_details
 from app.services.satellite import (
     _access_token,
+    require_sentinel_hub_processing,
     _bounds,
     _endpoint,
     _feature_datetime,
@@ -39,7 +41,7 @@ async def sync_plot_optical_history(db: AsyncSession, plot: Plot) -> dict:
     request cannot fall back to the newest cached scene and count it twice.
     Committed observations become visible while the rest is still processing.
     """
-    latest = await sync_satellite_for_station(db, plot.station_id, plot_id=plot.id, crop_id=plot.crop_id, force=True)
+    latest = await sync_satellite_for_station(db, plot.station_id, plot_id=plot.id, crop_id=plot.crop_id, force=False)
     scenes: list[dict] = []
     candidate = latest
     cursor = None
@@ -58,7 +60,7 @@ async def sync_plot_optical_history(db: AsyncSession, plot: Plot) -> dict:
         has_values = any(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) for value in values)
         has_image = candidate.get('image_available') or any((candidate.get('index_images') or {}).values())
         if not candidate.get('observation_id') or not candidate.get('captured_at') or not has_values or not has_image:
-            reason = 'No se encontraron más escenas con indicadores válidos en el período configurado.'
+            reason = candidate.get('data_warning') or 'No se encontraron más escenas con indicadores válidos en el período configurado.'
             break
         captured = datetime.fromisoformat(candidate['captured_at'].replace('Z', '+00:00'))
         if cursor and captured.date() >= cursor.date():
@@ -66,7 +68,11 @@ async def sync_plot_optical_history(db: AsyncSession, plot: Plot) -> dict:
             break
         scenes.append({'observation_id': candidate['observation_id'], 'captured_at': candidate['captured_at']})
         cursor = captured
-    return {**latest, 'history': scenes, 'history_count': len(scenes),
+        if candidate.get('error_code'):
+            reason = candidate.get('data_warning') or 'Copernicus no pudo completar el procesamiento.'
+            break
+    return {**latest, **({'error_code': candidate['error_code']} if candidate.get('error_code') else {}),
+            'history': scenes, 'history_count': len(scenes),
             'history_status': 'COMPLETE' if len(scenes) == OPTICAL_HISTORY_LIMIT else 'PARTIAL',
             'history_message': f'{len(scenes)} de {OPTICAL_HISTORY_LIMIT} escenas con indicadores disponibles.' + (f' {reason}' if reason else '')}
 
@@ -105,6 +111,36 @@ def pixel_inspection_point(values: np.ndarray, geometry: dict) -> dict | None:
     return None
 
 
+def spectral_review_candidates(indices: dict, geometry: dict) -> list[dict]:
+    """Require a complete 3x3 low-signal neighborhood, excluding masked pixels.
+
+    These are sampling-grid neighborhoods, not diagnosed damage polygons.
+    Stage applicability and scene quality are validated when interpreting a plot.
+    """
+    from app.services.soy_satellite_criteria import CRITERIA
+
+    points = []
+    for name, criterion in CRITERIA.items():
+        values = indices.get(name)
+        if values is None or min(values.shape) < 3:
+            continue
+        threshold = criterion["attention_below"]
+        low = np.isfinite(values) & (values < threshold)
+        supported = np.zeros_like(low)
+        core = np.ones((low.shape[0] - 2, low.shape[1] - 2), dtype=bool)
+        for dy in range(3):
+            for dx in range(3):
+                core &= low[dy:dy + core.shape[0], dx:dx + core.shape[1]]
+        supported[1:-1, 1:-1] = core
+        point = pixel_inspection_point(np.where(supported, values, np.nan), geometry)
+        if point:
+            value = point.pop("ndvi")
+            points.append({**point, "method": "spectral_low_neighborhood", "index": name,
+                           "value": value, "threshold": threshold,
+                           "minimum_neighbor_pixels": 9})
+    return points
+
+
 def inspection_point(geometry: dict, observation: SatelliteObservation | None) -> dict:
     stored = (observation.raw_payload or {}).get("inspection_point") if observation else None
     if stored and shape(geometry).covers(Point(stored["longitude"], stored["latitude"])):
@@ -121,6 +157,7 @@ def inspection_point(geometry: dict, observation: SatelliteObservation | None) -
 
 
 async def _raster(geometry: dict, captured_at: datetime, *, radar: bool, integration) -> bytes:
+    require_sentinel_hub_processing()
     start = captured_at.replace(hour=0, minute=0, second=0, microsecond=0)
     data_filter: dict[str, Any] = {
         "timeRange": {
@@ -172,11 +209,20 @@ async def sync_plot_satellite(db: AsyncSession, plot: Plot) -> dict:
         results["sentinel_2"] = await sync_plot_optical_history(db, plot)
     except Exception as exc:
         await db.rollback()
-        results["sentinel_2"] = {"status": "UNAVAILABLE", "reason": type(exc).__name__, "detail": "Revise los registros del servicio satelital"}
+        failure = provider_failure_details(exc)
+        results["sentinel_2"] = {"status": "UNAVAILABLE", "reason": type(exc).__name__,
+                                 **(failure or {}), "detail": "Revise los registros del servicio satelital"}
+    if results["sentinel_2"].get("error_code"):
+        # Optical processing, raster inspection and radar share the account.
+        # A quota/access failure applies to all of them; do not multiply calls.
+        results["sentinel_1"] = {"status": "UNAVAILABLE", "error_code": results["sentinel_2"]["error_code"]}
+        return results
     try:
         identifier = results['sentinel_2'].get('observation_id')
         observation = await db.get(SatelliteObservation, UUID(identifier)) if identifier else None
-        if observation and not (observation.raw_payload or {}).get("inspection_point"):
+        if (settings.satellite_processing_backend != "OPEN_DATA"
+                and observation and not (observation.raw_payload or {}).get("inspection_point")
+                and (observation.raw_payload or {}).get("processing_backend") != "OPEN_DATA"):
             content = await _raster(
                 plot.geojson, observation.captured_at, radar=False, integration=await _integration(db)
             )
@@ -198,6 +244,9 @@ async def sync_plot_satellite(db: AsyncSession, plot: Plot) -> dict:
         await db.rollback()
         results["inspection_point"] = {"status": "UNAVAILABLE", "reason": type(exc).__name__}
     # Radar uses its own collection and bands: it is never presented as NDVI.
+    if settings.satellite_processing_backend == "OPEN_DATA" or not settings.satellite_radar_enabled:
+        results["sentinel_1"] = {"status": "DISABLED", "reason": "Radar requiere procesamiento independiente"}
+        return results
     try:
         integration = await _integration(db)
         now = datetime.now(UTC)

@@ -16,6 +16,7 @@ from app.services.parcel_identity import geometry_key
 from app.services.satellite import local_satellite_image_path, local_satellite_index_image_path, versioned_index_url, INDEX_NAMES
 from app.services.spectral_palettes import VISUAL_VERSION
 from app.services.plot_satellite_context import plot_optical_history
+from app.services.satellite_errors import satellite_job_failure
 
 router=APIRouter(prefix="/public/parcel-imagery",tags=["Vista satelital por polígono"])
 
@@ -53,14 +54,22 @@ async def snapshot(db: AsyncSession, plot: Plot) -> dict:
              'vh_mean': raw.get('vh_mean'), 'unit': 'gamma0 lineal'} if radar_row else None
     job=await db.scalar(select(BackgroundJob).where(BackgroundJob.job_type=="PLOT_SATELLITE_SYNC",BackgroundJob.payload=={"plot_id":str(plot.id)}).order_by(BackgroundJob.created_at.desc()).limit(1))
     pending=job and job.status in {"PENDING","RUNNING"}
+    failure = satellite_job_failure(job)
     history_message = (((job.result or {}).get('sentinel_2') or {}).get('history_message')) if job else None
-    return {"id":str(plot.id),"status":"PROCESSING" if pending else "AVAILABLE" if history else "NO_VALID_SCENE",
+    if pending:
+        message = f"Buscando las 3 imágenes más recientes: {len(history)}/3 disponibles."
+    elif failure:
+        message = failure["message"] + (" Se conservan las imágenes anteriores." if history else "")
+    elif history:
+        message = history_message or f"{len(history)} de 3 imágenes con indicadores disponibles."
+    else:
+        message = "Aún no hay una escena válida procesada. Puede solicitar una nueva búsqueda; la disponibilidad depende de Copernicus."
+    return {"id":str(plot.id),"status":"PROCESSING" if pending else "FAILED" if failure else "AVAILABLE" if history else "NO_VALID_SCENE",
             "satellite":history[0] if history else None,"history":history,"radar":radar,
             "history_count":len(history),"history_limit":3,"job_status":job.status if job else None,
             "area_ha":float(plot.area_ha or 0),
-            "message":f"Buscando las 3 imágenes más recientes: {len(history)}/3 disponibles." if pending else
-                      history_message or f"{len(history)} de 3 imágenes con indicadores disponibles." if history else
-                      "Aún no hay una escena válida procesada. Puede solicitar una nueva búsqueda; la disponibilidad depende de Copernicus."}
+            "error_code": failure["error_code"] if failure and not pending else None,
+            "message": message}
 
 
 @router.post("")

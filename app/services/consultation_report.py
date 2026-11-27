@@ -99,6 +99,7 @@ def water_chart_svg(balance: dict) -> str:
 
 def report_view(context: dict) -> dict:
     from markupsafe import Markup
+    from app.services.parcel_decision_support import producer_alert, decision_support
 
     window = (context.get("windows") or {}).get(str(context.get("selected_window_hours", 72))) or {}
     names = {s["station_id"]: s["name"] for s in context.get("station_influences", [])}
@@ -149,6 +150,14 @@ def report_view(context: dict) -> dict:
                 ],
             }
         )
+    from app.services.consultation_model import SOIL_REFERENCE, SOURCE as MODEL_SOURCE
+    from app.services.parcel_guidance import field_review_candidate
+    from app.services.soy_satellite_criteria import enrich_soy_context, soy_satellite_summary
+
+    reviewed = enrich_soy_context(context)
+    candidate = field_review_candidate(reviewed)
+    # An isolated legacy NDVI minimum does not automatically justify a visit.
+    visit = candidate if candidate and candidate.get('spectral_neighborhood') and candidate.get('field_checks') else None
     water = context.get("water_balance") or {}
     code = (context.get("crop") or {}).get("code", "")
     sources = list(context.get("sources") or [])
@@ -177,7 +186,14 @@ def report_view(context: dict) -> dict:
             + "</small>"
         )
     return {
+        'report_alert': producer_alert(context),
+        'report_actions': decision_support(context)['actions'],
         "report_stations": stations,
+        "soil_reference": SOIL_REFERENCE,
+        "model_source": MODEL_SOURCE,
+        "has_soil_tension": any(metric['unit'] in {'cb', 'cB', 'kPa'} for row in stations for metric in row['metrics']),
+        "satellite_criteria": soy_satellite_summary(reviewed.get('soy_satellite_criteria'), technical=True),
+        "report_field_visit": visit,
         "water_text": Markup(report_markdown_html(water_summary(water))) if water else "",
         "water_chart": Markup(water_chart_svg(water)),
         "report_sources": sources,
@@ -191,7 +207,7 @@ async def consultation_assets(db, analysis) -> tuple[list[dict], dict[str, bytes
 
     from app.core.config import settings
     from app.db.models import PlotConversation, SatelliteObservation
-    from app.services.satellite import local_satellite_image_path
+    from app.services.satellite import local_satellite_image_path, local_satellite_index_image_path
 
     images, resources, messages = [], {}, []
     paths = []
@@ -204,8 +220,12 @@ async def consultation_assets(db, analysis) -> tuple[list[dict], dict[str, bytes
             path = local_satellite_image_path(observation)
             if path:
                 paths.append(
-                    (path, "Imagen de la escena seleccionada · " + str(scene.get("captured_at", "")))
+                    (path, "Imagen de la escena seleccionada · " + str(scene.get("captured_at", "")), "satellite")
                 )
+            ndvi_path = local_satellite_index_image_path(observation, 'ndvi')
+            if ndvi_path:
+                paths.append((ndvi_path, 'NDVI de la escena seleccionada · ' + str(scene.get('captured_at', ''))
+                              + '. Colores orientativos; no confirman daño.', 'satellite'))
     conversations = (
         await db.scalars(
             select(PlotConversation)
@@ -225,8 +245,8 @@ async def consultation_assets(db, analysis) -> tuple[list[dict], dict[str, bytes
             for image in message.get("images") or []:
                 candidate = Path(image.get("storage_path") or "").resolve()
                 if candidate.is_relative_to(root) and candidate.is_file():
-                    paths.append((candidate, "Fotografía adjunta a esta consulta; no confirma diagnóstico."))
-    for path, caption in paths[:5]:
+                    paths.append((candidate, "Fotografía adjunta a esta consulta; no confirma diagnóstico.", "field"))
+    for path, caption, kind in paths[:5]:
         try:
             if path.stat().st_size > 8 * 1024 * 1024:
                 continue
@@ -240,7 +260,18 @@ async def consultation_assets(db, analysis) -> tuple[list[dict], dict[str, bytes
             content = output.getvalue()
             url = "data:image/jpeg;base64," + base64.b64encode(content).decode("ascii")
             resources[url] = content
-            images.append({"url": url, "caption": caption})
+            images.append({"url": url, "caption": caption, "kind": kind})
         except (OSError, ValueError, Image.DecompressionBombError):
             continue
+    from app.services.consultation_model import documentary_support_images
+    for content, caption in documentary_support_images(analysis.context):
+        with Image.open(BytesIO(content)) as source:
+            prepared = source.convert('RGB')
+            prepared.thumbnail((1100, 1100))
+            output = BytesIO()
+            prepared.save(output, format='JPEG', quality=82)
+        content = output.getvalue()
+        url = 'data:image/jpeg;base64,' + base64.b64encode(content).decode('ascii')
+        resources[url] = content
+        images.append({'url': url, 'caption': caption, 'kind': 'reference'})
     return images, resources, messages

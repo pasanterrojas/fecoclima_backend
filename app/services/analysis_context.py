@@ -250,6 +250,7 @@ async def build_complete_analysis_context(
             "period": period,
         },
         "sensor_units": {"soil_moisture_pct": effective_soil_moisture_unit(station)},
+        "station_capabilities_policy": "Los canales no reportados no demuestran sensores ausentes ni fallas. Preserve límites por inventario y configuración; no invente valores ni promedie estaciones.",
         "phenology": phenology,
         "deterministic_result": {
             "alert_id": str(alert.id),

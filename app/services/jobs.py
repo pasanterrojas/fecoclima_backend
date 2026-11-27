@@ -167,6 +167,9 @@ async def handle_job(db: AsyncSession, job: BackgroundJob) -> dict[str, Any]:
     if job.job_type == "PLOT_ALERT_DISPATCH":
         from app.services.plot_alerts import dispatch_plot_alerts
         return await dispatch_plot_alerts(db)
+    if job.job_type == "STATION_CAPABILITIES_AUDIT":
+        from app.services.station_capabilities import audit_station_capabilities
+        return await audit_station_capabilities(db, UUID(payload['station_id']))
     if job.job_type == "PLOT_SATELLITE_SYNC":
         from app.db.models import Plot
         from app.services.plot_satellite import sync_plot_satellite

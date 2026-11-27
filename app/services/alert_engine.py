@@ -9,7 +9,7 @@ from typing import Any
 
 from app.services.soil_measurements import SOIL_VARIABLE_UNITS, normalize_soil_unit
 
-LEVEL_ORDER = {"DATOS_INSUFICIENTES": -1, "NINGUNA": 0, "MODERADA": 1, "GRAVE": 2}
+LEVEL_ORDER = {"DATOS_INSUFICIENTES": -1, "NINGUNA": 0, "MODERADA": 1, "EVALUACION_PARCIAL": 1.5, "GRAVE": 2}
 
 DEFAULT_ALERT_CONFIGURATION: dict[str, Any] = {
     "levels": {

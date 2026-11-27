@@ -60,6 +60,9 @@ class StationPayload(BaseModel):
     @classmethod
     def validate_soil_sensor_configuration(cls, value: dict[str, Any]) -> dict[str, Any]:
         from math import isfinite
+        if 'sensor_inventory' in value or 'reading_field_mapping' in value:
+            inventory = value.get('sensor_inventory') or {}
+            StationSensorInventoryPayload(**{**inventory, 'field_mapping': value.get('reading_field_mapping') or {}})
         from app.services.soil_measurements import normalize_soil_unit
         config = dict(value)
         if 'water_aggregation' in config:
@@ -290,6 +293,16 @@ class KnowledgePayload(BaseModel):
     active: bool = True
 
 
+class CopernicusCredentialsPayload(BaseModel):
+    client_id: str = Field(min_length=1, max_length=512)
+    client_secret: str | None = Field(default=None, max_length=8192)
+
+    @field_validator("client_id", "client_secret", mode="before")
+    @classmethod
+    def trim_credentials(cls, value):
+        return value.strip() or None if isinstance(value, str) else value
+
+
 class IntegrationPayload(BaseModel):
     name: str
     integration_type: str
@@ -375,3 +388,35 @@ class PhenologyCalculate(BaseModel):
     crop_code: str
     planting_date: date
     on_date: date | None = None
+
+
+class StationReadingMapping(BaseModel):
+    source_field: str = Field(min_length=1, max_length=100)
+    source_unit: str | None = Field(default=None, max_length=20)
+
+
+class StationSensorInventoryPayload(BaseModel):
+    manufacturer: str = Field(default='', max_length=100)
+    model: str = Field(default='', max_length=120)
+    sensors: dict[str, str] = Field(default_factory=dict)
+    field_mapping: dict[str, StationReadingMapping] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def validate_sensors(self):
+        from app.services.station_variables import VARIABLES
+        for key, state in self.sensors.items():
+            if key not in VARIABLES or state not in {'auto', 'installed', 'not_installed', 'not_integrated'}:
+                raise ValueError('Seleccione una variable y un estado de instalación válidos')
+        for key, mapping in self.field_mapping.items():
+            if key not in VARIABLES:
+                raise ValueError('Variable de correspondencia desconocida')
+            default = VARIABLES[key][2]
+            allowed = {default}
+            if default == '°C': allowed.add('°F')
+            if default == 'm/s': allowed.add('km/h')
+            if default == 'mm': allowed.add('in')
+            if key == 'pressure_hpa': allowed.add('Pa')
+            if key == 'soil_moisture_pct': allowed.add('cb')
+            if mapping.source_unit is not None and mapping.source_unit not in allowed:
+                raise ValueError(f'Unidad no compatible con {VARIABLES[key][1]}')
+        return self

@@ -1,5 +1,5 @@
 """Presentation instructions; numerical analysis remains in the Python pipeline."""
-PARCEL_LANGUAGE_REVISION = 'complete-widget-explanations-v9'
+PARCEL_LANGUAGE_REVISION = 'independent-audiences-v10'
 
 
 PRODUCER_VOICE_POLICY = """
@@ -21,12 +21,14 @@ Conserva la precisión sin recitar las reglas: una señal no demuestra una enfer
 
 
 def producer_voice_instruction(view_mode: str, purpose: str) -> str:
-    if purpose == 'PDF_REPORT' or (view_mode != 'producer' and purpose not in {'PHENOLOGY_ANALYSIS', 'ORCHESTRATOR'}):
+    if purpose == 'PDF_REPORT' or view_mode != 'producer':
         return ''
-    return '\n' + PRODUCER_VOICE_POLICY
+    return '\n' + PRODUCER_VOICE_POLICY + ('\nPara este widget, resume en 3 a 5 frases: qué ocurre, qué revisar y qué hacer. Omite siglas de índices, fórmulas y detalles de procesamiento.' if purpose != 'CROP_CHAT' else '')
 
 
 def parcel_language_instruction(view_mode: str, purpose: str) -> str:
+    if view_mode == 'technical' and purpose in {'ORCHESTRATOR', 'PHENOLOGY_ANALYSIS'}:
+        return "\nVista técnica: conserva valores, unidades, criterios fenológicos, fechas, fuentes y limitaciones verificables. Presenta interpretación y acción agronómica sin aplicar la simplificación del productor."
     if purpose == 'PHENOLOGY_ANALYSIS':
         return (
             '\nPRIORIDAD EDITORIAL DEL WIDGET 3: Redacta una explicación conectada en español cotidiano, '
@@ -76,7 +78,7 @@ def parcel_language_instruction(view_mode: str, purpose: str) -> str:
             'regresión, dosel, fórmulas, porcentajes de confianza ni nombres de variables. '
             'Evita también «turgencia», «perfil edáfico», «manejo sanitario» y «ventana»: di hojas firmes o caídas, '
             'tierra a la profundidad de las raíces, cuidado del cultivo y período analizado. '
-            'Explica normalmente en 180 a 320 palabras, sin rellenar cuando la evidencia sea escasa. '
+            'Explica normalmente en 80 a 130 palabras, sin rellenar cuando la evidencia sea escasa. '
             'Usa tres apartados: «Qué está pasando», «Qué aporta la imagen» y «Qué hacer ahora». '
             'Primero da la conclusión y su importancia para el cultivo: relaciona las lecturas del período, '
             'la etapa estimada y las alertas con sus causas verificadas, sin repetir la ficha de datos. '

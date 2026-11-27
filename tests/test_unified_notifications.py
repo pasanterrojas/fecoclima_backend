@@ -105,6 +105,31 @@ async def test_subscription_records_consent_and_selected_channels(context, monke
     assert (await client.patch('/notifications/address-book/'+str(row.id),json={'active':True})).status_code==409
 
 
+async def test_confirmation_mail_failure_is_visible_and_resubscription_recovers(context, monkeypatch):
+    import re
+    db, user, station, client = context
+    messages = []
+    async def failed(message):
+        messages.append(message)
+        raise RuntimeError('simulated SMTP outage')
+    monkeypatch.setattr(subscriptions, 'send_mail', failed)
+    payload = {'email':'retry@example.org','consent':True,'email_enabled':True}
+    assert (await client.post('/notifications/subscriptions/request', json=payload)).status_code == 503
+    row = await db.scalar(select(EmailSubscription).where(EmailSubscription.email == payload['email']))
+    assert row.status == 'PENDING'
+    old_token = re.search(r'confirmar=([A-Za-z0-9_-]+)',
+                         messages[0].get_body(preferencelist=('plain',)).get_content()).group(1)
+    async def capture(message):
+        messages.append(message)
+    monkeypatch.setattr(subscriptions, 'send_mail', capture)
+    assert (await client.post('/notifications/subscriptions/request', json=payload)).status_code == 202
+    token = re.search(r'confirmar=([A-Za-z0-9_-]+)',
+                     messages[1].get_body(preferencelist=('plain',)).get_content()).group(1)
+    assert (await client.post('/notifications/subscriptions/confirm', json={'token':old_token})).status_code == 400
+    assert (await client.post('/notifications/subscriptions/confirm', json={'token':token})).status_code == 200
+    assert row.status == 'ACTIVE' and row.email_enabled
+
+
 async def test_alert_code_and_preview_never_consume_a_trigger(context, monkeypatch):
     db, client, event, generated=await prepare(context,monkeypatch)
     assert event.code.startswith('ALT-') and event.station_id is not None

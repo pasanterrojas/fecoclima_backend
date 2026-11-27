@@ -25,7 +25,7 @@ async def test_refresh_fetches_latest_and_two_prior_dates(monkeypatch):
     assert result['observation_id'] == scenes[0]['observation_id']
     assert [item['captured_at'] for item in result['history']] == [item['captured_at'] for item in scenes]
     calls = provider.await_args_list
-    assert calls[0].kwargs['force'] is True and 'before' not in calls[0].kwargs
+    assert calls[0].kwargs['force'] is False and 'before' not in calls[0].kwargs
     assert calls[1].kwargs['before'] == datetime(2026, 10, 19, 12, tzinfo=UTC)
     assert calls[2].kwargs['before'] == datetime(2026, 10, 16, 12, tzinfo=UTC)
     assert all(call.kwargs['plot_id'] == plot.id for call in calls)
@@ -69,6 +69,7 @@ async def test_catalog_metadata_without_image_and_indicators_is_not_counted(monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize('same_day_result', [False, True])
 async def test_historical_query_excludes_latest_day_and_never_uses_latest_cache(monkeypatch, same_day_result):
+    monkeypatch.setattr(satellite.settings, 'satellite_processing_backend', 'SENTINEL_HUB')
     plot = SimpleNamespace(id=uuid4(), active=True, deleted_at=None, geojson={'type': 'Polygon'}, crop_id=None)
     latest = SimpleNamespace(raw_payload={'processing_geometry': plot.geojson, 'indices': {'recl': 1}})
     monkeypatch.setattr(satellite, '_integration', AsyncMock(return_value=None))

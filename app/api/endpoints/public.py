@@ -618,6 +618,8 @@ async def dashboard(
             maximum_code,
             classification["configuration"]["levels"]["DATOS_INSUFICIENTES"],
         )
+        if maximum_code == 'EVALUACION_PARCIAL':
+            maximum_settings = {'label': 'Revisión con sensores disponibles', 'color': 'amber'}
         current_alert = {
             # El agente recibe exactamente la evaluación que representa el
             # encabezado “Peor nivel · últimas 72 horas”.
@@ -626,8 +628,8 @@ async def dashboard(
             "rule_version": active_rule.version if active_rule else None,
             "current_evaluation_id": str(latest_eval.id) if latest_eval else None,
             "current_level": latest_eval.level if latest_eval else "DATOS_INSUFICIENTES",
-            "level_label": classification["label"],
-            "level_color": classification["color"],
+            "level_label": "Revisión con sensores disponibles" if display_eval.level == "EVALUACION_PARCIAL" else classification["label"],
+            "level_color": "amber" if display_eval.level == "EVALUACION_PARCIAL" else classification["color"],
             "maximum_level_72h": maximum_code,
             "maximum_level_label": maximum_settings.get("label", maximum_code.title()),
             "maximum_level_color": maximum_settings.get("color", "gray"),
@@ -665,6 +667,16 @@ async def dashboard(
             "simple_explanation": "No fue posible crear una evaluación para los filtros seleccionados.",
         }
 
+    from app.services.station_capabilities import capability_summary, annotate_conditions, compact_capabilities
+    from app.services.station_variables import STRUCTURAL_STATES
+    capabilities = capability_summary(station)
+    current_alert = annotate_conditions(current_alert, capabilities)
+    metric_fields = {'temperature':'temperature_c', 'feels_like':'feels_like_c', 'humidity':'humidity_pct',
+        'dew_point':'dew_point_c', 'wind':'wind_speed_ms', 'rain':'rain_mm', 'pressure':'pressure_hpa',
+        'solar':'solar_wm2', 'et':'evapotranspiration_mm', 'uv':'uv_index',
+        'soil_temperature':'soil_temperature_c', 'soil_moisture':'soil_moisture_pct', 'leaf_sensor':'leaf_sensor_value'}
+    if latest:
+        metrics = [metric for metric in metrics if ((capabilities.get('fields') or {}).get(metric_fields.get(metric['key'])) or {}).get('state') not in STRUCTURAL_STATES]
     latest_summary = await db.scalar(
         select(WeatherDailySummary)
         .where(WeatherDailySummary.station_id == station.id)
@@ -674,7 +686,7 @@ async def dashboard(
     required_missing = [
         item["label"]
         for item in current_alert["conditions"]
-        if item["status"] == "missing"
+        if item["status"] == "missing" and item.get("availability_kind") != "station_scope"
     ]
     leaf_config = station.leaf_sensor_config or {}
     quality_notes = [
@@ -694,6 +706,7 @@ async def dashboard(
         "record_completeness_percentage": round(latest_summary.completeness_pct, 1) if latest_summary else 0,
         "variable_completeness_percentage": current_alert["completion_percentage"],
         "missing_variables": required_missing,
+        "station_scope": current_alert.get("station_scope", []),
         "outliers": latest_summary.outlier_count if latest_summary else 0,
         "notes": quality_notes,
     }
@@ -825,6 +838,10 @@ async def dashboard(
         }
         for row in readings
     ]
+    for entry in series:
+        for field, capability in (capabilities.get('fields') or {}).items():
+            if field in entry and capability.get('state') in {'NOT_INSTALLED', 'NOT_INTEGRATED', 'MAPPING_PENDING'}:
+                entry[field] = None
     return {
         "station": model_dict(
             station,
@@ -848,6 +865,7 @@ async def dashboard(
         "alert": current_alert,
         "series": series,
         "year_comparison": year_comparison,
+        "capabilities": compact_capabilities(capabilities),
         "forecast": forecast_data,
         "forecast_status": forecast_status,
         "forecast_risk": forecast_risk,

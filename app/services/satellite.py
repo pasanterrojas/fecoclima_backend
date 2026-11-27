@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import random
@@ -18,6 +19,7 @@ from app.core.config import settings
 from app.core.crypto import decrypt_secret
 from app.db.models import IntegrationConfig, Plot, SatelliteObservation, Station
 from app.services.serialization import model_dict
+from app.services.satellite_errors import provider_failure_details
 from app.services.spectral_palettes import INDEX_CLASSES, VISUAL_VERSION, index_legend
 
 logger = structlog.get_logger(__name__)
@@ -25,6 +27,7 @@ _token_cache: dict[str, dict[str, Any]] = {}
 _catalog_scene_cache: dict[str, dict[str, Any]] = {}
 
 INDEX_NAMES = ("ndvi", "ndmi", "ndwi", "evi", "savi", "ndre", "gndvi", "nbr", "msi", "recl")
+OPTICAL_PROVIDERS = ("COPERNICUS_DATA_SPACE_SENTINEL_2_L2A", "SENTINEL_2_L2A_OPEN_DATA")
 
 
 def _number(value: Any, default: float) -> float:
@@ -360,6 +363,7 @@ def satellite_runtime_config(integration: IntegrationConfig | None) -> dict[str,
         ),
         "minimum_valid_pixels": int(_bounded_number(config.get("minimum_valid_pixels"), 25, 1, 100000)),
         "minimum_valid_coverage_percentage": minimum_coverage,
+        "target_valid_coverage_percentage": _bounded_number(config.get("target_valid_coverage_percentage"), 100, minimum_coverage, 100),
         "preferred_valid_coverage_percentage": preferred_coverage,
         "max_stale_days": int(_bounded_number(config.get("max_stale_days"), 45, 1, 366)),
         "default_map_opacity": _bounded_number(config.get("default_map_opacity"), 0.78, 0.1, 1),
@@ -779,7 +783,7 @@ async def _access_token(integration: IntegrationConfig | None) -> str:
             "Faltan credenciales OAuth de Copernicus. Configure client_id en Parámetros JSON y el client_secret en el campo Secreto."
         )
     token_url = _endpoint(integration, "token_url", settings.copernicus_token_url)
-    cache_key = f"{token_url}|{client_id}"
+    cache_key = f"{token_url}|{client_id}|{hashlib.sha256(client_secret.encode()).hexdigest()}"
     now = datetime.now(UTC)
     cached = _token_cache.get(cache_key) or {}
     if cached.get("token") and cached.get("expires_at") and cached["expires_at"] > now + timedelta(seconds=60):
@@ -992,6 +996,11 @@ def _process_payload(
     }
 
 
+def require_sentinel_hub_processing() -> None:
+    if settings.satellite_processing_backend == "OPEN_DATA":
+        raise RuntimeError("OPEN_DATA bloquea el procesamiento de Sentinel Hub para evitar consumo de cupo.")
+
+
 async def _process_raster(
     geometry: dict[str, Any],
     time_from: datetime,
@@ -1003,6 +1012,7 @@ async def _process_raster(
     media_type: str,
     token: str | None = None,
 ) -> bytes:
+    require_sentinel_hub_processing()
     access_token = token or await _access_token(integration)
     payload = _process_payload(
         geometry, time_from, time_to, max_cloud, evalscript=evalscript, media_type=media_type
@@ -1153,6 +1163,7 @@ async def _index_statistics(
     *,
     resolution_m: float = 10.0,
 ) -> dict[str, Any]:
+    require_sentinel_hub_processing()
     token = await _access_token(integration)
     time_from, time_to = _statistics_time_range(captured_at)
     resolution_m = _bounded_statistics_resolution_m(geometry, resolution_m)
@@ -1373,7 +1384,14 @@ async def _latest_complete_observation(
     query = select(SatelliteObservation).where(SatelliteObservation.plot_id == plot_id)
     if before is not None:
         query = query.where(SatelliteObservation.captured_at < before)
-    rows = list((await db.scalars(query.order_by(SatelliteObservation.captured_at.desc()).limit(80))).all())
+    ordering = [] if before is not None else [SatelliteObservation.raw_payload['coverage_selected_at'].as_string().desc().nullslast()]
+    if before is not None and settings.satellite_processing_backend == "OPEN_DATA":
+        from app.services.satellite_open_data import COVERAGE_POLICY_VERSION
+        # Reuse the historical capture already screened by the current coverage policy,
+        # instead of re-searching because a newer, cloudy legacy row remains stored.
+        ordering = [case((SatelliteObservation.raw_payload['coverage_policy_version'].as_string()
+                          == COVERAGE_POLICY_VERSION, 1), else_=0).desc()]
+    rows = list((await db.scalars(query.order_by(*ordering, SatelliteObservation.captured_at.desc()).limit(80))).all())
     return next((row for row in rows if satellite_observation_is_complete(row)), None)
 
 
@@ -1425,6 +1443,9 @@ def _cached_observation_result(
         "statistics": raw.get("statistics") or {},
         "quality": quality,
         "processing_error": raw.get("processing_error"),
+        "processing_backend": raw.get("processing_backend") or "SENTINEL_HUB",
+        "source_attribution": raw.get("source_attribution"),
+        "candidate_checks": raw.get("candidate_checks") or [],
         "image_available": bool(local_satellite_image_path(observation)),
         "index_images": {name: versioned_index_url(f"/api/v1/public/satellite/{observation.id}/indices", name, raw.get("index_visual_versions") or {}) for name in index_paths},
         "visual_layers_available": len(index_paths),
@@ -1560,6 +1581,7 @@ async def _evaluate_catalog_candidates(
             if accepted or explicit_scene_id:
                 return feature, stats_result, attempts
         except Exception as exc:
+            provider_failure = provider_failure_details(exc)
             attempts.append({
                 "scene_id": scene_key,
                 "captured_at": captured_at.isoformat(),
@@ -1569,6 +1591,7 @@ async def _evaluate_catalog_candidates(
                 "reason": f"No fue posible evaluar la escena: {str(exc)[:500]}",
                 "source": source,
                 "status": "FAILED",
+                **({"error_code": provider_failure["error_code"]} if provider_failure else {}),
             })
             logger.warning(
                 "satellite_scene_quality_failed",
@@ -1576,6 +1599,9 @@ async def _evaluate_catalog_candidates(
                 captured_at=captured_at.isoformat(),
                 error=str(exc)[:1000],
             )
+            # Account-wide failures cannot be fixed by trying older scenes.
+            if provider_failure:
+                break
     return None, None, attempts
 
 def build_satellite_analysis(
@@ -1814,7 +1840,10 @@ async def satellite_observation_payload(
         "plot_crop_id": str(plot.crop_id) if plot.crop_id else None,
         "plot_area_ha": float(plot.area_ha) if plot.area_ha is not None else None,
         "processing_status": raw.get("processing_status"),
+        "processing_backend": raw.get("processing_backend") or "SENTINEL_HUB",
+        "source_attribution": raw.get("source_attribution"),
         "scene_id": raw.get("scene_id"),
+        "coverage_selected_at": raw.get("coverage_selected_at"),
         "geometry_mode": raw.get("geometry_mode") or analysis["geometry_mode"],
         "processing_error": raw.get("processing_error"),
         "image_available": bool(local_satellite_image_path(observation)),
@@ -1918,6 +1947,14 @@ async def sync_satellite_for_station(
     if not plot or not plot.active or plot.deleted_at:
         raise ValueError("Parcela no disponible")
     integration = await _integration(db)
+    if settings.satellite_processing_backend == "OPEN_DATA":
+        from app.services.satellite_open_data import sync_open_data
+
+        await _acquire_station_refresh_lock(db, plot.id, crop_id)
+        return await sync_open_data(
+            db, plot, integration=integration, force=force, target_date=target_date,
+            scene_id=scene_id, before=before,
+        )
     runtime = satellite_runtime_config(integration)
     client_id, client_secret = _oauth_credentials(integration)
     credentials_ready = bool(client_id and client_secret)
@@ -2023,10 +2060,20 @@ async def sync_satellite_for_station(
     latest_catalog_at = _feature_datetime(latest_catalog_feature)
 
     if selected_feature is None:
+        provider_failure = next(
+            (failure for attempt in attempts
+             if (failure := provider_failure_details(attempt.get("error_code") or attempt.get("reason", "")))),
+            None,
+        )
+        evaluation_failed = bool(attempts) and all(item.get("status") == "FAILED" for item in attempts)
         warning = (
             "Las escenas recientes no alcanzaron el mínimo de píxeles válidos dentro del polígono. "
             "Se conserva el último NDVI válido almacenado."
         )
+        if provider_failure:
+            warning = provider_failure["message"]
+        elif evaluation_failed:
+            warning = "Copernicus no pudo evaluar las escenas disponibles. Puede volver a intentar más tarde."
         if latest_valid and not explicit_request:
             raw = dict(latest_valid.raw_payload or {})
             raw.update({
@@ -2041,15 +2088,19 @@ async def sync_satellite_for_station(
             latest_valid.raw_payload = raw
             await db.commit()
             await db.refresh(latest_valid)
-            return _cached_observation_result(
+            result = _cached_observation_result(
                 latest_valid,
                 plot,
                 credentials_ready=credentials_ready,
                 runtime=runtime,
                 warning=warning,
             )
+            if provider_failure:
+                result["error_code"] = provider_failure["error_code"]
+            return result
         return {
-            "status": "NO_VALID_SCENE",
+            "status": "UNAVAILABLE" if provider_failure or evaluation_failed else "NO_VALID_SCENE",
+            "error_code": provider_failure["error_code"] if provider_failure else None,
             "plot_id": str(plot.id),
             "processing_credentials_configured": credentials_ready,
             "data_warning": warning,
@@ -2293,6 +2344,7 @@ async def catalog_scenes_for_station(
     cache_key = json.dumps(
         {
             "station_id": str(station.id),
+            "processing_backend": settings.satellite_processing_backend,
             "geometry": geometry,
             "date_from": date_from.isoformat(),
             "date_to": date_to.isoformat(),
@@ -2309,14 +2361,27 @@ async def catalog_scenes_for_station(
         result = cached["result"]
     else:
         try:
-            result = await _search_copernicus_catalog_for_geometry(
-                integration,
-                geometry,
-                date_from,
-                date_to,
-                runtime["provider_tile_cloud_ceiling_percentage"],
-                max(item_limit, runtime["catalog_limit"]),
-            )
+            if settings.satellite_processing_backend == "OPEN_DATA":
+                from app.services.satellite_open_data import search_scenes
+
+                try:
+                    features = await search_scenes(
+                        geometry, date_from, date_to,
+                        {**runtime, "catalog_limit": max(item_limit, runtime["catalog_limit"])},
+                    )
+                except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                    raise CatalogTemporaryError("El catálogo público no está disponible temporalmente") from exc
+                result = {"features": features, "catalog_mode": "OPEN_DATA",
+                          "catalog_url": settings.satellite_open_data_catalog_url}
+            else:
+                result = await _search_copernicus_catalog_for_geometry(
+                    integration,
+                    geometry,
+                    date_from,
+                    date_to,
+                    runtime["provider_tile_cloud_ceiling_percentage"],
+                    max(item_limit, runtime["catalog_limit"]),
+                )
             _catalog_scene_cache[cache_key] = {
                 "expires_at": datetime.now(UTC) + timedelta(minutes=30),
                 "result": result,
@@ -2353,241 +2418,26 @@ async def test_copernicus_integration(
     db: AsyncSession,
     station_id: UUID | None = None,
 ) -> dict[str, Any]:
-    """Execute a real, phase-by-phase Copernicus test with valid-scene fallback."""
-    station_query = select(Station).where(
-        Station.active.is_(True),
-        Station.deleted_at.is_(None),
-    )
-    if station_id:
-        station_query = station_query.where(Station.id == station_id)
-    else:
-        station_query = station_query.where(
-            or_(
-                Station.influence_geojson.is_not(None),
-                (Station.latitude.is_not(None) & Station.longitude.is_not(None)),
-            )
-        ).order_by(Station.name, Station.id).limit(1)
-    station = await db.scalar(station_query)
-    if not station:
-        return {
-            "station_id": str(station_id) if station_id else None,
-            "status": "FAILED",
-            "processing_error": "No existe la estación seleccionada o no está activa",
-            "diagnostics": {"geometry": "NOT_RUN", "catalog": "NOT_RUN", "oauth": "NOT_RUN", "process": "NOT_RUN", "statistics": "NOT_RUN"},
-        }
-
+    """Validate credentials without invoking quota-consuming image APIs."""
     integration = await _integration(db)
-    runtime = satellite_runtime_config(integration)
     client_id, client_secret = _oauth_credentials(integration)
-    diagnostics: dict[str, Any] = {
-        "geometry": "PENDING",
-        "catalog": "PENDING",
-        "oauth": "NOT_CONFIGURED" if not (client_id and client_secret) else "PENDING",
-        "process": "NOT_RUN",
-        "statistics": "NOT_RUN",
-        "endpoints": {
-            "stac": _catalog_url(integration),
-            "token": _endpoint(integration, "token_url", settings.copernicus_token_url),
-            "process": _endpoint(integration, "process_url", settings.copernicus_process_url),
-            "statistics": _endpoint(integration, "statistics_url", settings.copernicus_statistics_url),
-        },
+    diagnostics = {"oauth": "NOT_CONFIGURED", "catalog": "NOT_RUN",
+                   "process": "SKIPPED_NO_QUOTA_TEST", "statistics": "SKIPPED_NO_QUOTA_TEST"}
+    result = {
+        "station_id": str(station_id) if station_id else None,
+        "status": "FAILED", "processing_backend": settings.satellite_processing_backend,
+        "processing_units_used": 0, "image_available": False,
+        "processing_credentials_configured": bool(client_id and client_secret),
+        "processing_error": None, "diagnostics": diagnostics,
     }
-
-    try:
-        geometry = station_geometry(station)
-        geometry_source = "station_polygon" if _polygon_geometry(station.influence_geojson) else "station_point_radius"
-        diagnostics["geometry"] = "COMPLETED"
-        diagnostics["geometry_source"] = geometry_source
-        diagnostics["geometry_type"] = geometry.get("type")
-        diagnostics["station_coordinates"] = {
-            "latitude": station.latitude,
-            "longitude": station.longitude,
-            "radius_m": station.influence_radius_m or settings.satellite_auto_radius_m,
-        }
-    except Exception as exc:
-        message = str(exc)[:1000]
-        diagnostics["geometry"] = "FAILED"
-        diagnostics["geometry_error"] = message
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "FAILED",
-            "processing_error": f"Falló la validación de la geozona de la estación: {message}",
-            "image_available": False,
-            "processing_credentials_configured": bool(client_id and client_secret),
-            "diagnostics": diagnostics,
-        }
-
-    try:
-        today = datetime.now(UTC).date()
-        catalog = await _search_copernicus_catalog_for_geometry(
-            integration,
-            geometry,
-            today - timedelta(days=runtime["lookback_days"]),
-            today,
-            runtime["provider_tile_cloud_ceiling_percentage"],
-            runtime["catalog_limit"],
-        )
-        diagnostics["catalog"] = "COMPLETED"
-        diagnostics["catalog_scenes"] = catalog["count"]
-    except CatalogTemporaryError as exc:
-        message = str(exc)[:1000]
-        diagnostics["catalog"] = "DEGRADED"
-        diagnostics["catalog_error"] = message
-        diagnostics["catalog_retryable"] = True
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "PARTIAL",
-            "processing_error": (
-                "El catálogo de Copernicus está temporalmente inestable. "
-                "La geometría de la estación es válida y la prueba puede repetirse sin cambiar el polígono. "
-                f"Detalle técnico: {message}"
-            ),
-            "image_available": False,
-            "processing_credentials_configured": bool(client_id and client_secret),
-            "diagnostics": diagnostics,
-        }
-    except Exception as exc:
-        message = str(exc)[:1000]
-        diagnostics["catalog"] = "FAILED"
-        diagnostics["catalog_error"] = message
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "FAILED",
-            "processing_error": f"Falló la fase STAC/catalog: {message}",
-            "image_available": False,
-            "processing_credentials_configured": bool(client_id and client_secret),
-            "diagnostics": diagnostics,
-        }
-
-    if not catalog["features"]:
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "PARTIAL",
-            "processing_error": "El catálogo respondió, pero no encontró escenas dentro del período y umbral de nubosidad configurados.",
-            "image_available": False,
-            "processing_credentials_configured": bool(client_id and client_secret),
-            "diagnostics": {**diagnostics, "catalog": "COMPLETED_NO_SCENE"},
-        }
-
-    latest_feature = catalog["features"][0]
     if not (client_id and client_secret):
-        captured_at = _feature_datetime(latest_feature)
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "CATALOG_ONLY",
-            "processing_error": None,
-            "image_available": False,
-            "processing_credentials_configured": False,
-            "scene_id": latest_feature.get("id"),
-            "captured_at": captured_at.isoformat(),
-            "diagnostics": diagnostics,
-        }
-
+        result["processing_error"] = "Faltan client_id/client_secret para verificar las credenciales."
+        return result
     try:
         await _access_token(integration)
         diagnostics["oauth"] = "COMPLETED"
-    except Exception as exc:
-        message = str(exc)[:1000]
+        result["status"] = "AUTHENTICATED"
+    except Exception:
         diagnostics["oauth"] = "FAILED"
-        diagnostics["oauth_error"] = message
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "FAILED",
-            "processing_error": message,
-            "image_available": False,
-            "processing_credentials_configured": True,
-            "scene_id": latest_feature.get("id"),
-            "captured_at": _feature_datetime(latest_feature).isoformat(),
-            "diagnostics": diagnostics,
-        }
-
-    plot = await ensure_station_plot(db, station)
-    feature, stats_result, attempts = await _evaluate_catalog_candidates(
-        db,
-        plot,
-        catalog["features"],
-        geometry,
-        integration,
-        runtime,
-    )
-    diagnostics["candidate_checks"] = attempts
-    if feature is None or stats_result is None:
-        diagnostics["statistics"] = "NO_VALID_SCENE"
-        return {
-            "station_id": str(station.id),
-            "station": station.name,
-            "status": "PARTIAL",
-            "processing_error": "Ninguna escena reciente alcanzó el mínimo de píxeles y cobertura válidos dentro del polígono.",
-            "image_available": False,
-            "visual_layers_available": 0,
-            "processing_credentials_configured": True,
-            "scene_id": latest_feature.get("id"),
-            "captured_at": _feature_datetime(latest_feature).isoformat(),
-            "indices": {},
-            "diagnostics": diagnostics,
-        }
-
-    captured_at = _feature_datetime(feature)
-    selected_rank = next(
-        (index for index, item in enumerate(catalog["features"], start=1) if str(item.get("id")) == str(feature.get("id"))),
-        1,
-    )
-    diagnostics["statistics"] = str((stats_result.get("quality") or {}).get("status") or "COMPLETED")
-    diagnostics["quality"] = stats_result.get("quality") or {}
-    diagnostics["selected_scene_rank"] = selected_rank
-    diagnostics["latest_catalog_scene_at"] = _feature_datetime(latest_feature).isoformat()
-    diagnostics["fallback_used"] = selected_rank > 1
-
-    start, end = _scene_time_range(captured_at)
-    image_available = False
-    process_error: str | None = None
-    try:
-        image = await _process_image(geometry, start, end, runtime["provider_tile_cloud_ceiling_percentage"], integration)
-        image_available = bool(image)
-        diagnostics["process"] = "COMPLETED" if image_available else "NO_IMAGE"
-    except Exception as exc:
-        process_error = str(exc)[:1000]
-        diagnostics["process"] = "FAILED"
-        diagnostics["process_error"] = process_error
-
-    visual_layers_available = 0
-    visual_error: str | None = None
-    try:
-        visual_layers, visual_errors = await _process_index_images(
-            geometry, start, end, runtime["provider_tile_cloud_ceiling_percentage"], integration
-        )
-        visual_layers_available = len(visual_layers)
-        diagnostics["visual_layers"] = "COMPLETED" if visual_layers_available == len(INDEX_NAMES) else "PARTIAL"
-        diagnostics["visual_layers_available"] = visual_layers_available
-        diagnostics["visual_layer_errors"] = visual_errors
-        if visual_errors:
-            visual_error = ", ".join(f"{name}: {message}" for name, message in visual_errors.items())[:1000]
-    except Exception as exc:
-        visual_error = str(exc)[:1000]
-        diagnostics["visual_layers"] = "FAILED"
-        diagnostics["visual_layers_error"] = visual_error
-
-    phase_errors = [item for item in (process_error, visual_error) if item]
-    completed = image_available and visual_layers_available == len(INDEX_NAMES) and diagnostics["statistics"] == "COMPLETED"
-    status = "PROCESSED" if completed else "PARTIAL"
-    return {
-        "station_id": str(station.id),
-        "station": station.name,
-        "status": status,
-        "processing_error": " | ".join(phase_errors) or None,
-        "image_available": image_available,
-        "visual_layers_available": visual_layers_available,
-        "processing_credentials_configured": True,
-        "scene_id": feature.get("id"),
-        "captured_at": captured_at.isoformat(),
-        "indices": stats_result.get("indices") or {},
-        "quality": stats_result.get("quality") or {},
-        "fallback_used": selected_rank > 1,
-        "diagnostics": diagnostics,
-    }
+        result["processing_error"] = "No se pudieron validar las credenciales OAuth. Revise las llaves y la conexión."
+    return result

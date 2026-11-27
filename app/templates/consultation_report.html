@@ -1,24 +1,39 @@
 <!doctype html><html lang="es"><meta charset="utf-8">
-<style>@page{size:A4;margin:17mm}body{font:10pt sans-serif;color:#15334a}h1,h2,h3{color:#004481}h1{font-size:20pt}h2{font-size:14pt;margin-top:22px}table{width:100%;border-collapse:collapse;margin:10px 0}td,th{padding:6px;border:1px solid #ccd9e4;overflow-wrap:anywhere}th{background:#eaf3f8;text-align:left}small,footer{color:#567083}img{max-width:100%;max-height:260px}figure{break-inside:avoid}pre{white-space:pre-wrap;font:9pt sans-serif}.note{padding:10px;background:#f0f6fa}tr{break-inside:avoid}</style>
+<style>
+@page{size:A4;margin:18mm 16mm 22mm;@bottom-left{content:"FECOCLIMA IA · Consulta técnica";font:8pt sans-serif;color:#647b83}@bottom-right{content:"Página " counter(page) " de " counter(pages);font:8pt sans-serif;color:#647b83}}
+body{font:9.5pt "DejaVu Sans",sans-serif;color:#243f49;line-height:1.5}h1,h2,h3{color:#144b64}h1{font-size:24pt;line-height:1.2;margin:15px 0 8px}h2{font-size:13pt;margin:24px 0 12px;padding:10px 12px;background:#edf5f3;border-left:4px solid #488c72}h3{font-size:11pt;margin:18px 0 8px}h1,h2,h3,h4{break-after:avoid}.report-brand{background:#124860;color:white;padding:16px 20px;border-radius:9px;border-bottom:5px solid #72af8d}.report-brand strong{font-size:18pt;letter-spacing:1px}.report-brand span{color:#b9e0cc}.report-brand p{font-size:8.5pt;margin:4px 0 0;color:#e0eeed}.report-subtitle{font-size:12pt;color:#577078;margin-bottom:16px}.metadata th{width:38%;background:#edf4f6;color:#325b69}.metadata td{font-weight:bold}.summary-box{background:#f3f7fa;border:1px solid #d5e3e7;border-radius:8px;padding:12px 16px;margin:16px 0;break-inside:avoid}.summary-box h3{margin:0 0 8px}.summary-box ul{margin:7px 0;padding-left:18px}.alert-badge{display:inline-block;padding:5px 12px;border-radius:12px;font-weight:bold;font-size:9pt}.alert-badge.green{background:#dff1e4;color:#23623a}.alert-badge.yellow{background:#fff0bf;color:#765300}.alert-badge.red{background:#ffe2df;color:#a22b22}table{width:100%;border-collapse:collapse;margin:10px 0;font-size:8.5pt}td,th{padding:8px 7px;border-bottom:1px solid #dce6e9;overflow-wrap:anywhere;vertical-align:top}th{background:#e8f1f5;text-align:left;color:#285565}tr:nth-child(even) td{background:#f7fafb}tr{break-inside:avoid}thead{display:table-header-group}small,footer{color:#627b83;font-size:8pt}img{max-width:100%;max-height:260px}figure{break-inside:avoid;margin:15px 0;padding:10px;border:1px solid #dce6e9;border-radius:8px}figcaption{font-size:8pt;color:#627b83;margin-top:6px}pre{white-space:pre-wrap;font:8.5pt sans-serif}.note{padding:10px 12px;background:#f5f8fa;border-left:3px solid #98b4c3;font-size:8.5pt}.metrics th:last-child,.metrics td:last-child{white-space:nowrap;width:9%}a{color:#166c81;text-decoration:underline}footer{margin-top:24px;padding-top:12px;border-top:2px solid #72af8d}p{orphans:3;widows:3}
+</style>
+<header class="report-brand"><strong>FECOCLIMA <span>IA</span></strong><p>Inteligencia para su parcela · Evidencia, seguimiento y decisiones</p></header>
+
 <h1>Informe de consulta técnica realizada</h1>
-<p>FECOCLIMA IA · {{ context.plot.name }} · {{ context.crop.name }}</p>
-<table><tr><th>Fecha de siembra</th><td>{{ context.plot.planting_date }}</td></tr>
+<p class="report-subtitle">{{ context.plot.name }} · {{ context.crop.name }}</p>
+<table class="metadata"><tr><th>Fecha de siembra</th><td>{{ context.plot.planting_date }}</td></tr>
 <tr><th>Referencia del análisis</th><td>{{ context.reference_at }}</td></tr>
 <tr><th>Período analizado</th><td>{{ context.selected_window_hours | default(72) }} horas</td></tr>
 <tr><th>Estado fenológico estimado</th><td>{{ context.phenology.stage_name }}</td></tr>
 <tr><th>Superficie</th><td>{{ context.plot.area_ha }} ha</td></tr></table>
 <p class="note">Consulta basada en la evidencia guardada para la fecha indicada. La fenología es estimada; confirme en campo. Las fuentes documentales aportan referencias y no constituyen observaciones de esta parcela.</p>
+<section class="summary-box"><h3>Prioridades para la parcela</h3>{% if report_alert %}<span class="alert-badge {{ report_alert.color }}">{{ report_alert.label }}</span>{% else %}<small>Orientación preventiva · Sin clasificación de alerta demostrada</small>{% endif %}<ul>{% for action in report_actions %}<li>{{ action }}</li>{% endfor %}</ul></section>
 <h2>1. Evidencia observada según la estación meteorológica automática</h2>
 {% for station in report_stations %}<h3>{{ station.name }}</h3>
-<p>Período: {{ station.from }} a {{ station.to }} · {{ station.samples }} lecturas · {{ station.status }}</p>
-<table><tr><th>Variable</th><th>Valor del período</th><th>Mínimo</th><th>Máximo</th><th>Unidad</th></tr>
+<p>Período analizado: {{ station.from }} a {{ station.to }} · {{ station.samples }} lecturas · {{ station.status }}</p>
+<table class="metrics"><tr><th>Variable</th><th>Valor del período analizado</th><th>Mínimo</th><th>Máximo</th><th>Unidad</th></tr>
 {% for metric in station.metrics %}<tr><td>{{ metric.label }}</td><td>{{ metric.value }}</td><td>{{ metric.minimum | observed }}</td><td>{{ metric.maximum | observed }}</td><td>{{ metric.unit }}</td></tr>{% endfor %}</table>
 <small>La falta de un sensor no se interpreta como cero. Los acumulados de las reglas conservan la semántica registrada y no sustituyen el balance diario con agregación confirmada.</small>
 <table><tr><th>Condición publicada</th><th>Resultado</th><th>Evidencia</th></tr>
 {% for condition in station.conditions %}<tr><td>{{ condition.label }}</td><td>{{ condition.status }}</td><td>{{ condition.explanation }}</td></tr>{% endfor %}</table>{% endfor %}
+{% if has_soil_tension %}
+<h3>Referencia documental de tensión del suelo</h3>
+<p>Lecturas conservadas en centibares (cb/kPa). Los porcentajes siguientes se transcriben del borrador como ejemplos aproximados por textura; no son mediciones de la parcela ni una calibración del sensor.</p>
+<table><tr><th>Lectura (cb/kPa)</th><th>Estado orientativo</th><th>Arenoso (%)</th><th>Franco (%)</th><th>Arcilloso (%)</th></tr>
+{% for row in soil_reference %}<tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>{% endfor %}</table>
+<small>Fuente: {{ model_source }}. No se convierten automáticamente las lecturas a porcentaje ni se aplican estos ejemplos a las reglas. Para convertirlas se requiere una curva de retención calibrada para el suelo y sensor.</small>
+{% endif %}
 <h3>Observación satelital seleccionada</h3>
-{% if context.satellite %}<p>Captura: {{ context.satellite.captured_at }} · NDVI: {{ context.satellite.ndvi | observed }}. Un índice no confirma una enfermedad ni cuantifica daños.</p>{% else %}<p>No hay escena válida para esta consulta.</p>{% endif %}
-{% for image in report_images %}<figure><img src="{{ image.url }}"><figcaption>{{ image.caption }}</figcaption></figure>{% endfor %}
+{% if context.satellite %}<p>Fecha real de captura: {{ context.satellite.captured_at }} · NDVI: {{ context.satellite.ndvi | observed }}. Un índice no confirma una enfermedad ni cuantifica daños.</p>{% else %}<p>No hay escena válida para esta consulta.</p>{% endif %}
+<p>La fecha de captura puede ser anterior a la consulta; no se presenta como una imagen tomada en ese momento.</p>
+{% for line in satellite_criteria %}<p>{{ line }}</p>{% endfor %}
+{% for image in report_images %}{% if image.kind | default('field') == 'satellite' %}<figure><img src="{{ image.url }}"><figcaption>{{ image.caption }}</figcaption></figure>{% endif %}{% endfor %}
 <h3>Agua requerida y agua registrada</h3>
 <div>{{ water_text }}</div>{{ water_chart }}
 {% if context.water_balance | default(false) %}
@@ -31,6 +46,14 @@
 <h2>3. Sugerencia de acciones</h2>
 <p>Verifique el estado fenológico y la humedad en la zona de raíces. Revise las señales observadas, el pronóstico y las condiciones que la estación no reporta antes de decidir el manejo.</p>
 {% if field_guidance %}{{ field_guidance }}{% else %}<p>Inspeccione sectores con síntomas o diferencias visibles en campo; no hay una guía específica documentada para esta fase. Las hipótesis requieren verificación.</p>{% endif %}
+{% if report_field_visit %}<h3>Ubicación sugerida para inspección</h3>
+<p>Grupo de muestras con señal baja para el estado fenológico estimado en la captura del {{ report_field_visit.captured_at }}. Es una referencia de inspección, no un daño confirmado. Compruebe el estado actual de esa zona antes de decidir el manejo.</p>
+{% for check in report_field_visit.field_checks %}<p>{{ check }}</p>{% endfor %}
+<p><a href="{{ report_field_visit.maps_url }}">Abrir ubicación en Google Maps</a> · {{ report_field_visit.latitude }}, {{ report_field_visit.longitude }}</p>{% endif %}
+<h3>Imágenes de apoyo de esta consulta</h3>
+{% for image in report_images %}{% if image.kind | default('field') == 'field' %}<figure><img src="{{ image.url }}"><figcaption>{{ image.caption }}</figcaption></figure>{% endif %}{% endfor %}
+<p>Solo se adjuntan imágenes vinculadas a esta consulta. Las fotos de ejemplo del borrador no identifican síntomas en esta parcela.</p>
+{% for image in report_images %}{% if image.kind | default('field') == 'reference' %}<figure><h4>Imagen documental de referencia</h4><img src="{{ image.url }}"><figcaption>{{ image.caption }}</figcaption></figure>{% endif %}{% endfor %}
 <h3>Próximos tres días · pronóstico, no medición</h3>
 {% for day in context.forecast.days %}<p>{{ day.date }} · {{ day.temperature_min_c | observed }} a {{ day.temperature_max_c | observed }} °C · Lluvia prevista: {{ day.precipitation_mm | observed }} mm.</p>{% endfor %}
 <h3>Conversación y observaciones del productor</h3>

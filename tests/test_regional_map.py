@@ -53,6 +53,33 @@ def readings():
     return result
 
 
+def test_latest_station_is_last_observation_not_window_mean_and_retains_stale_date():
+    reading = readings()[-1]
+    reading.temperature_c = 33
+    reading.rain_mm = 0
+    result = regional_map.latest_station_summary(station(), reading, END)
+    assert result['values']['temperature'] == 33
+    assert result['values']['rain'] == 0
+    assert result['latest_at'] == reading.sampled_at.isoformat()
+    delayed = regional_map.latest_station_summary(station(), reading, END + timedelta(days=2))
+    assert delayed['stale'] and delayed['statuses']['temperature'] == 'STALE'
+    assert delayed['values']['temperature'] == 33
+
+
+def test_latest_station_respects_inventory_mapping_and_soil_units():
+    s = station(integration_config={'soil_moisture_unit': 'cb',
+        'sensor_inventory': {'sensors': {'temperature_c': 'not_installed'}},
+        'sensor_capabilities_audit': {'mapping_pending_fields': ['humidity_pct']}})
+    result = regional_map.latest_station_summary(s, readings()[-1], END)
+    assert result['values']['temperature'] is None
+    assert result['values']['humidity'] is None
+    assert result['values']['soil_moisture'] is None
+    assert result['values']['soil_tension'] is not None
+    empty = regional_map.latest_station_summary(s, None, END)
+    assert empty['latest_at'] is None and empty['stale']
+    assert all(value is None for value in empty['values'].values())
+
+
 def test_counter_baseline_midday_and_midnight_resets():
     rows = readings()
     s = station()
@@ -159,6 +186,39 @@ async def test_climate_raster_is_transparent_outside_any_influence():
     with Image.open(BytesIO(await regional_map.climate_tile(snapshot, "rain", 6, 22, 36))) as image:
         assert image.size == (256, 256)
         assert np.asarray(image)[:, :, 3].max() == 0
+
+
+@pytest.mark.asyncio
+async def test_live_layer_is_public_continuous_and_excludes_stale_readings(monkeypatch, tmp_path):
+    import json
+    from app.api.endpoints import regional_map as endpoints
+
+    monkeypatch.setattr(map_terrain.settings, 'storage_path', tmp_path)
+    stations = [{'longitude': lon, 'latitude': lat, 'stale': False,
+                 'values': {'temperature': value}}
+                for lon, lat, value in [(-56, -25, 20), (-54, -25, 30), (-55, -23, 25)]]
+    stations.append({'longitude': -55, 'latitude': -24, 'stale': True,
+                     'values': {'temperature': 50}})
+    path = map_terrain.cache_dir() / 'live-snapshots' / '202611262330.json'
+    map_terrain.atomic_write(path, json.dumps({'stations': stations}).encode())
+    calls = []
+    original = endpoints.climate_tile
+    async def render(snapshot, *args, **kwargs):
+        calls.append((snapshot, kwargs))
+        return await original(snapshot, *args, **kwargs)
+    monkeypatch.setattr(endpoints, 'climate_tile', render)
+    app = FastAPI()
+    app.include_router(endpoints.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        url = '/public/map/latest/202611262330/tiles/temperature/6/22/36.png'
+        response = await client.get(url)
+        assert response.status_code == 200
+        assert len(calls[0][0]['stations']) == 3 and calls[0][1]['regional'] is True
+        with Image.open(BytesIO(response.content)) as image:
+            assert np.asarray(image)[:, :, 3].max() > 0
+        assert (await client.get(url)).content == response.content
+        assert len(calls) == 1
+        assert (await client.get(url.replace('202611262330', 'invalid'))).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -347,3 +407,19 @@ def test_regional_surface_and_alpha_have_no_hard_cut_at_one_hundred_km():
     assert np.max(np.abs(np.diff(values))) < .1
     assert np.max(np.abs(np.diff(alpha))) < .01
     assert (alpha>0).all() and (alpha<1).all()
+
+
+def test_registered_network_stays_connected_to_delayed_san_pedro_without_using_its_old_value():
+    # Real network coordinates; fresh readings form the southern cluster.
+    stations = [{'longitude': lon, 'latitude': lat, 'values': {'temperature': value}}
+                for lon, lat, value in [(-55.79837, -27.21946, 25),
+                    (-55.088469, -25.796317, 28), (-55.24054, -26.1051, 27)]]
+    san_pedro = {'longitude': -56.68992, 'latitude': -24.57983,
+                 'values': {'temperature': 999}, 'stale': True}
+    snapshot = {'stations': stations, 'network_stations': [*stations, san_pedro]}
+    longitude = np.linspace(-56.68992, -55.088469, 101)[None, :]
+    latitude = np.linspace(-24.57983, -25.796317, 101)[None, :]
+    values, alpha = regional_map.interpolate_region(snapshot, 'temperature', longitude, latitude,
+                                                     return_opacity=True)
+    assert (alpha >= 0.39).all()  # Visible along the whole connection, not just at its ends.
+    assert (values >= 25).all() and (values <= 28).all()  # 999 never enters the estimates.

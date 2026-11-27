@@ -16,6 +16,7 @@ shapely==2.1.2
 pyproj==3.7.2
 weasyprint==66.0
 tifffile==2025.6.11
+rasterio==1.4.4
 openpyxl==3.1.5
 pgvector==0.5.0
 pypdf==5.8.0

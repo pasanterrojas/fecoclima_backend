@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.satellite import OPTICAL_PROVIDERS
+
 import uuid
 from typing import Literal
 from datetime import UTC, datetime, timedelta
@@ -37,7 +39,7 @@ async def parcel_history(
     rows = (await db.scalars(query.order_by(Plot.created_at.desc(), Plot.id.desc()).offset(offset).limit(limit))).all()
     counts = dict((await db.execute(select(SatelliteObservation.plot_id, func.count()).where(
         SatelliteObservation.plot_id.in_([row.id for row in rows]),
-        SatelliteObservation.provider == 'COPERNICUS_DATA_SPACE_SENTINEL_2_L2A',
+        SatelliteObservation.provider.in_(OPTICAL_PROVIDERS),
     ).group_by(SatelliteObservation.plot_id))).all())
     return {'items': [{**model_dict(row), 'scene_count': counts.get(row.id, 0)} for row in rows],
             'total': total or 0, 'limit': limit, 'offset': offset}
@@ -70,7 +72,7 @@ async def archived_parcel_images(
     plot = await _archived_parcel(db, plot_id)
     query = select(SatelliteObservation).where(
         SatelliteObservation.plot_id == plot_id,
-        SatelliteObservation.provider == 'COPERNICUS_DATA_SPACE_SENTINEL_2_L2A',
+        SatelliteObservation.provider.in_(OPTICAL_PROVIDERS),
     )
     total = await db.scalar(select(func.count()).select_from(query.subquery()))
     rows = (await db.scalars(query.order_by(SatelliteObservation.captured_at.desc(), SatelliteObservation.id.desc()).offset(offset).limit(limit))).all()

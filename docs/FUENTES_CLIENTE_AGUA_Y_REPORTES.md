@@ -133,3 +133,22 @@ Verificación del 30/10/2026: 515 pruebas del backend aprobadas con PostgreSQL d
 ### Revisión del tono para productores
 
 La revisión editorial `complete-widget-explanations-v9` actualiza los prompts predeterminados del código y ocho agentes iniciales publicados en la base local. Las nuevas versiones conservan modelo, proveedor, plantilla, parámetros y esquema; las anteriores permanecen en el historial y el notificador personalizado se conserva. El W3 no recibe pronóstico, regresión histórica ni interpretaciones del agente meteorológico, y explica solo agua y desarrollo de la etapa con las señales de suelo e imagen pertinentes. La voz común sustituye jerga por palabras cotidianas y mantiene conversiones, validaciones y detalles de sensores como instrucciones internas, no como avisos para copiar. Se verificaron 518 pruebas en la suite completa y luego la única prueba afectada por la nueva redacción de horizontes temporales, que pasó tras ajustar su comprobación semántica. La prueba del contexto del agente verifica expresamente que W3 no reciba pronóstico. No se hizo una llamada real a IA en esta validación.
+
+
+Revisión del borrador Word del 26-11-2026: se conservaron las tres secciones del informe
+(evidencia observada, identificación de situación y sugerencia de acciones), los rótulos
+«Período analizado» y «Estado fenológico estimado», y el NDVI con la fecha real de captura.
+El botón de PDF se presenta al final de la vista Técnico. La exportación de este modelo
+reutiliza la interpretación técnica guardada o un resumen calculado sin llamadas nuevas
+al proveedor de IA. Una plantilla personalizada anterior no sustituye este modelo.
+Los informes con la misma evidencia se reutilizan; cambios en contexto, interpretaciones
+o conversación generan un PDF nuevo. Se mantienen los controles de propiedad del análisis
+para crear, consultar y descargar el archivo, incluso en el acceso público por navegador.
+
+La tabla de textura y porcentajes del borrador es un anexo documental cuando existen
+mediciones en cb/kPa; no convierte las lecturas ni modifica las reglas o la clasificación.
+Las capturas antiguas de trigo y sus cifras son ejemplos, no datos para precargar. Los
+síntomas e inspección de Cercospora ya estaban en Alerta Soja x dia.xlsx; sus tres fotos
+del Word se incorporan solo como referencias, en soja y etapas de monitoreo compatibles,
+con un rótulo explícito que las distingue de fotos de esta parcela. El mapa del PDF usa
+solo una ubicación validada; no incorpora el fondo histórico como si fuera una captura actual.

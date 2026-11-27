@@ -21,6 +21,80 @@ router = APIRouter(prefix="/public/map", tags=["Mapa regional sin WebGL"])
 Actor = Annotated[BrowserParcelActor, Depends(browser_actor)]
 
 
+@router.get('/latest')
+async def latest_stations(db: DbSession, response: Response):
+    from datetime import UTC, datetime
+    from app.services.regional_map import build_latest_snapshot
+
+    response.headers['Cache-Control'] = 'no-store'
+    reference = datetime.now(UTC)
+    key = reference.strftime('%Y%m%d%H%M')
+    path = cache_dir() / 'live-snapshots' / f'{key}.json'
+    if path.is_file():
+        return json.loads(path.read_text())
+    from sqlalchemy import text
+    await db.execute(text('SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))'),
+                     {'key': 'regional-live:' + key})
+    if path.is_file():
+        return json.loads(path.read_text())
+    snapshot = await build_latest_snapshot(db, reference)
+    snapshot['tile_key'] = key
+    snapshot['live_variables'] = map_variables([s for s in snapshot['stations'] if not s['stale']
+                                               and s['latitude'] is not None and s['longitude'] is not None])
+    for variable in snapshot['live_variables']:
+        if variable['id'] in {'rain', 'et'}:
+            variable['available_stations'] = 0  # Different delivery intervals are not comparable totals.
+    atomic_write(path, json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode())
+    from datetime import timedelta
+    import asyncio
+    import shutil
+    cutoff = (reference - timedelta(hours=2)).strftime('%Y%m%d%H%M')
+    def prune():
+        for folder in ('live-snapshots', 'live-climate-v1', 'live-climate-v2'):
+            root = cache_dir() / folder
+            if root.is_dir():
+                for entry in root.iterdir():
+                    stamp = entry.stem if entry.is_file() else entry.name
+                    if len(stamp) == 12 and stamp.isdigit() and stamp < cutoff:
+                        if entry.is_dir():
+                            shutil.rmtree(entry, ignore_errors=True)
+                        else:
+                            entry.unlink(missing_ok=True)
+    await asyncio.to_thread(prune)
+    return snapshot
+
+
+@router.get('/latest/{key}/tiles/{variable}/{z}/{x}/{y}.png')
+async def latest_climate(key: str, variable: str, z: int, x: int, y: int, request: Request,
+                         domain: Literal['regional', 'influence'] = 'regional',
+                         scale: Literal['relative', 'absolute'] = 'relative'):
+    import re
+
+    _validate_tile(z, x, y)
+    if not re.fullmatch(r'\d{12}', key) or variable not in VARIABLES:
+        raise HTTPException(404, 'Capa no disponible')
+    if variable in {'rain', 'et'}:
+        raise HTTPException(409, 'Para comparar acumulados use el análisis de 72 horas')
+    path = cache_dir() / 'live-snapshots' / f'{key}.json'
+    if not path.is_file():
+        raise HTTPException(410, 'Actualice las lecturas del mapa')
+    snapshot = json.loads(path.read_text())
+    # Stale values remain visible as dated markers, never as current spatial evidence.
+    snapshot['network_stations'] = snapshot['stations']
+    snapshot['stations'] = [s for s in snapshot['stations'] if not s['stale']]
+    if next(v for v in map_variables(snapshot['stations']) if v['id'] == variable)['available_stations'] < 3:
+        raise HTTPException(409, 'Se necesitan tres estaciones con lecturas recientes')
+    tile = cache_dir() / f'live-climate-v2/{key}/{variable}/{domain}/{scale}/{z}/{x}/{y}.png'
+    if tile.is_file():
+        return Response(tile.read_bytes(), media_type='image/png',
+                        headers={'Cache-Control': 'public,max-age=60'})
+    _rate(request, 240)
+    data = await climate_tile(snapshot, variable, z, x, y, regional=domain == 'regional',
+                              relative=scale == 'relative')
+    atomic_write(tile, data)
+    return Response(data, media_type='image/png', headers={'Cache-Control': 'public,max-age=60'})
+
+
 def _rate(request, limit):
     from app.api.endpoints.agent_public import _check_rate_limit
 
@@ -121,8 +195,9 @@ async def climate(
     if job.status != "COMPLETED":
         raise HTTPException(409, "El análisis todavía no está listo")
     snapshot = _snapshot(job_id)
+    snapshot['network_stations'] = snapshot['stations']
     adjusted = altitude and variable == "temperature"
-    path = cache_dir() / f"climate-v7/{job_id}/{variable}/{domain}/{scale}/{int(adjusted)}/{z}/{x}/{y}.png"
+    path = cache_dir() / f"climate-v8/{job_id}/{variable}/{domain}/{scale}/{int(adjusted)}/{z}/{x}/{y}.png"
     if path.is_file():
         return Response(
             path.read_bytes(), media_type="image/png", headers={"Cache-Control": "public,max-age=86400"}

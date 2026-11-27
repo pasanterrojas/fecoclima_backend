@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     satellite_max_cloud_percentage: float = 40.0
     satellite_auto_radius_m: int = 750
     satellite_refresh_hours: int = 24
+    satellite_processing_backend: Literal["OPEN_DATA", "SENTINEL_HUB"] = "SENTINEL_HUB"
+    satellite_open_data_catalog_url: str = "https://earth-search.aws.element84.com/v1/search"
+    satellite_open_data_collection: str = "sentinel-2-c1-l2a"
+    satellite_open_data_max_side: int = Field(default=1024, ge=64, le=2048)
+    satellite_open_data_retry_minutes: int = Field(default=30, ge=5, le=1440)
+    satellite_radar_enabled: bool = False
     external_http_timeout_seconds: int = 45
     ai_base_url: str | None = None
     ai_api_key: str | None = None
@@ -82,6 +88,7 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     smtp_from: str = "no-reply@example.com"
     smtp_starttls: bool = True
+    satellite_reference_max_age_days: int = 45
     frontend_base_url: str = "http://localhost:3000/fecoclima-ia"
 
     storage_path: Path = Path("/data")

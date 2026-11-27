@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.satellite import OPTICAL_PROVIDERS
+
 import uuid
 from typing import Literal
 from datetime import UTC, datetime
@@ -701,7 +703,7 @@ async def get_plot_satellite(plot_id: uuid.UUID, db: DbSession, _: AnalystUser) 
     if not plot or plot.deleted_at: _not_found("Parcela")
     observations = (await db.scalars(select(SatelliteObservation).where(
         SatelliteObservation.plot_id == plot.id,
-        SatelliteObservation.provider == "COPERNICUS_DATA_SPACE_SENTINEL_2_L2A",
+        SatelliteObservation.provider.in_(OPTICAL_PROVIDERS),
     ).order_by(SatelliteObservation.captured_at.desc()))).all()
     observation = next((row for row in observations if (row.raw_payload or {}).get("processing_geometry") == plot.geojson), None)
     if not observation: return None

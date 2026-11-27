@@ -65,6 +65,10 @@ def daily_history(station, readings, reference):
         expected = (end - begin).total_seconds() / 60 / interval
         values, coverage = {}, {}
         for key, (field, _, low, high, _, _) in VARIABLES.items():
+            inventory = (config.get('sensor_inventory') or {}).get('sensors') or {}
+            pending = (config.get('sensor_capabilities_audit') or {}).get('mapping_pending_fields') or []
+            if inventory.get(field) in {'not_installed', 'not_integrated'} or field in pending:
+                continue
             if key == "soil_moisture_pct" and unit != "%" or key == "soil_tension_cb" and unit != "cb":
                 continue
             # Raw leaf scales (e.g. 0..15) do not measure hours.

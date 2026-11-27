@@ -179,9 +179,13 @@ def calculate_water_balance(
         for day in days:
             expected = max(1, round(1440 / max(1, station.expected_interval_minutes or 10)))
             rows = by_date.get(day["date"], [])
-            rain = aggregate_water_day(rows, "rain_mm", modes.get("rain_mm"), expected=expected)
+            inventory = ((station.integration_config or {}).get('sensor_inventory') or {}).get('sensors') or {}
+            pending = ((station.integration_config or {}).get('sensor_capabilities_audit') or {}).get('mapping_pending_fields') or []
+            rain_rows = [] if inventory.get('rain_mm') in {'not_installed', 'not_integrated'} or 'rain_mm' in pending else rows
+            et_rows = [] if inventory.get('evapotranspiration_mm') in {'not_installed', 'not_integrated'} or 'evapotranspiration_mm' in pending else rows
+            rain = aggregate_water_day(rain_rows, "rain_mm", modes.get("rain_mm"), expected=expected)
             et = aggregate_water_day(
-                rows, "evapotranspiration_mm", modes.get("evapotranspiration_mm"), expected=expected
+                et_rows, "evapotranspiration_mm", modes.get("evapotranspiration_mm"), expected=expected
             )
             needed = day["required_mm"]
             # Current day remains incomplete: do not compare a full-day demand to partial-day rain.

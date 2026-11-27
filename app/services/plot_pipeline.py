@@ -32,9 +32,12 @@ from app.services.geospatial import coverage_percentage, sync_plot_influences
 from app.services.phenology import calculate_stage
 from app.services.plot_satellite_context import plot_satellite_context
 from app.services.sensor_contingency import with_sensor_contingency
+from app.services.station_capabilities import capability_summary, annotate_conditions, compact_capabilities
+from app.services.station_variables import RULE_CHANNELS, STRUCTURAL_STATES
 from app.services.technical_references import REFERENCE_REVISION, reference_manifest, stage_monitoring
 from app.services.water_balance import build_water_balance
 from app.services.serialization import model_dict
+from app.services.soy_satellite_criteria import enrich_soy_context
 from app.services.soil_tension import soil_tension
 from app.services.alert_engine import select_soil_criterion
 from app.services.soil_measurements import (
@@ -83,7 +86,8 @@ def rolling_windows(
     for hours in (WINDOWS if window_hours is None else (window_hours,)):
         start = reference - timedelta(hours=hours)
         rows = [row for at, row in sorted(unique.items()) if start < at <= reference]
-        values = summarize_readings_for_conditions(rows, station)
+        baseline = max((row for at, row in unique.items() if at <= start), key=lambda row: utc(row.sampled_at), default=None)
+        values = summarize_readings_for_conditions(rows, station, window_start=start, baseline=baseline)
         # Six published conditions were calibrated as daily values. Keep the
         # observed cumulative values AND explicit normalized rule inputs.
         rule_values = dict(values)
@@ -290,6 +294,7 @@ def diagnose_window(
     *,
     has_rule: bool = True,
     has_phenology: bool = True,
+    capabilities: dict | None = None,
 ) -> list[dict[str, str]]:
     """Expose truthful, actionable reasons; never replace missing measurements with estimates.
 
@@ -326,6 +331,13 @@ def diagnose_window(
     for spec in specs:
         coverage_key = 'soil_moisture_avg_pct' if spec.variable == SOIL_TENSION_VARIABLE else spec.variable
         coverage = window.get('variable_completeness_pct', {}).get(coverage_key)
+        field = ((capabilities or {}).get('fields') or {}).get(RULE_CHANNELS.get(spec.variable)) or {}
+        if field.get('state') in STRUCTURAL_STATES:
+            code = 'STATION_SCOPE_' + field['state']
+            add(code, f"{field['label']}: {field['state_label']}. No es una falla de transmisión.",
+                'Confirme inventario, correspondencia e interpretación del canal en Estaciones > Sensores y capacidades.', spec.variable)
+            issues[-1]['kind'] = 'station_scope'
+            continue
         if coverage is None:
             add('UNKNOWN_RULE_VARIABLE', f'La variable «{spec.label}» no es compatible con este motor de análisis.',
                 'Corrija la variable en Administración > Cultivos > Reglas y alertas.', spec.variable)
@@ -531,16 +543,23 @@ async def build_plot_analysis(
                 .limit(1)
             )
         )
+        capabilities = capability_summary(station, readings, reference=reference)
+        latest_payload = model_dict(latest, exclude={"raw_payload", "imported_by"}) if latest else None
+        if latest_payload:
+            for channel, field in capabilities.get('fields', {}).items():
+                if field['state'] in {'NOT_INSTALLED', 'NOT_INTEGRATED', 'MAPPING_PENDING'}:
+                    latest_payload[channel] = None
         raw.append(
             {
                 "station_id": str(station.id),
                 "name": unescape(station.name),
-                "reading": model_dict(latest, exclude={"raw_payload", "imported_by"}) if latest else None,
+                "reading": latest_payload,
+                "capabilities": compact_capabilities(capabilities),
                 "sensor_units": {
                     "soil_moisture_pct": effective_soil_moisture_unit(station),
                     "leaf_sensor_value": str(effective_leaf_sensor_config(station).get("unit") or ("h" if effective_leaf_sensor_config(station).get("mode") == "hours" else "señal")),
                 },
-                "soil_tension": soil_tension(latest.soil_moisture_pct if latest else None, effective_soil_moisture_unit(station)),
+                "soil_tension": soil_tension(latest_payload.get("soil_moisture_pct") if latest_payload else None, effective_soil_moisture_unit(station)),
             }
         )
         station_windows[str(station.id)] = rolling_windows(readings, station, reference, window_hours=window_hours)
@@ -549,9 +568,9 @@ async def build_plot_analysis(
             window["condition_adaptations"] = adaptations
             window["data_issues"] = diagnose_window(
                 window, station_specs, station, has_rule=bool(rule),
-                has_phenology=bool(phenology.get('stage_code')),
+                has_phenology=bool(phenology.get('stage_code')), capabilities=capabilities,
             )
-            window["alert"] = evaluate_window(window, station_specs, diseases, phenology, rule)
+            window["alert"] = annotate_conditions(evaluate_window(window, station_specs, diseases, phenology, rule), capabilities, variables={spec.key: spec.variable for spec in station_specs})
             window["alert"]["condition_adaptations"] = adaptations
             if adaptations:
                 window["alert"]["classification_basis"] = "explicit_soil_unit_criterion"
@@ -566,7 +585,8 @@ async def build_plot_analysis(
                 'completion_percentage': alert.get('completion_percentage', 0),
                 'record_completeness_percentage': window['completeness_pct'],
                 'variable_completeness_percentage': alert.get('completion_percentage', 0),
-                'missing_variables': [condition['label'] for condition in alert.get('conditions', []) if condition['status'] == 'missing'],
+                'missing_variables': [condition['label'] for condition in alert.get('conditions', []) if condition['status'] == 'missing' and condition.get('availability_kind') != 'station_scope'],
+                'station_scope': alert.get('station_scope', []),
                 'outliers': window['outliers'],
                 'notes': [item['message'] for item in window['data_issues']],
                 'data_issues': window['data_issues'],
@@ -692,6 +712,12 @@ async def build_plot_analysis(
             "Interpretar exclusivamente; prohibido calcular, extrapolar cifras o inventar coordenadas."
         ),
     }
+    context = enrich_soy_context(context)
+    from app.services.parcel_decision_support import decision_support, producer_alert
+    from app.services.satellite_reference import satellite_reference
+    context['decision_support'] = decision_support(context)
+    context['producer_alert'] = producer_alert(context)
+    context['satellite_reference'] = satellite_reference(context)
     analysis = PlotAnalysis(
         plot_id=plot.id, reference_at=reference, context=context, agent_results={}, created_by=created_by
     )

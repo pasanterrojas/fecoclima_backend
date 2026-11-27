@@ -7,8 +7,9 @@ from sqlalchemy import case, select
 
 from app.api.deps import AdminUser, DbSession
 from app.core.crypto import encrypt_secret, mask_secret
+from app.core.config import settings
 from app.db.models import IntegrationConfig, IntegrationLog, Station
-from app.schemas.resources import IntegrationPayload
+from app.schemas.resources import CopernicusCredentialsPayload, IntegrationPayload
 from app.services.audit import write_audit
 from app.services.serialization import model_dict
 from app.services.forecast import fetch_open_meteo
@@ -19,6 +20,62 @@ router = APIRouter(prefix="/integrations", tags=["Integraciones"])
 
 def _serialize(row: IntegrationConfig) -> dict:
     return {**model_dict(row, exclude={"encrypted_secret", "deleted_at"}), "secret_masked": ("••••••" + (row.secret_hint or "")) if row.encrypted_secret else None, "has_secret": bool(row.encrypted_secret)}
+
+
+async def _copernicus_settings(db: DbSession) -> dict:
+    from app.services.satellite import _integration, _oauth_credentials
+
+    row = await _integration(db)
+    client_id, secret = _oauth_credentials(row)
+    return {
+        "integration_id": str(row.id) if row else None,
+        "client_id": client_id or "",
+        "has_secret": bool(secret),
+        "credential_source": "database" if row and row.encrypted_secret else "environment" if secret else "missing",
+        "processing_backend": settings.satellite_processing_backend,
+        "radar_enabled": settings.satellite_radar_enabled,
+        "last_result": row.last_result if row else None,
+        "last_run_at": row.last_run_at if row else None,
+    }
+
+
+@router.get("/copernicus/settings", description="Estado administrativo de credenciales; nunca devuelve el secreto.")
+async def copernicus_settings(db: DbSession, _: AdminUser) -> dict:
+    return await _copernicus_settings(db)
+
+
+@router.put("/copernicus/settings", description="Guarda y activa credenciales cifradas. Un secreto vacío conserva el actual. No cambia el proveedor de procesamiento.")
+async def save_copernicus_settings(payload: CopernicusCredentialsPayload, request: Request,
+                                   db: DbSession, actor: AdminUser) -> dict:
+    from sqlalchemy import text
+    from app.services.satellite import _oauth_credentials
+
+    # Serialize first-time setup and simultaneous key rotations across API workers.
+    await db.execute(text("SELECT pg_advisory_xact_lock(70626311)"))
+    before = await _copernicus_settings(db)
+    row = await db.scalar(select(IntegrationConfig).where(
+        IntegrationConfig.provider == "COPERNICUS_DATA_SPACE", IntegrationConfig.deleted_at.is_(None),
+    ).order_by(IntegrationConfig.active.desc(), IntegrationConfig.updated_at.desc()).limit(1))
+    _, current_secret = _oauth_credentials(row)
+    secret = payload.client_secret or current_secret
+    if not secret:
+        raise HTTPException(422, "Ingrese el Client Secret para configurar Copernicus por primera vez.")
+    if not row:
+        row = IntegrationConfig(name="Copernicus · mantenimiento de credenciales", integration_type="SATELLITE",
+                                provider="COPERNICUS_DATA_SPACE", created_by=actor.id)
+        db.add(row)
+    row.non_sensitive_config = {**(row.non_sensitive_config or {}), "client_id": payload.client_id}
+    # Normalize legacy JSON credentials so an embedded old ID cannot override the new ID.
+    row.encrypted_secret = encrypt_secret(secret)
+    row.secret_hint = secret[-4:]
+    row.active = True
+    await db.flush()
+    await db.refresh(row)
+    after = await _copernicus_settings(db)
+    await write_audit(db, action="COPERNICUS_CREDENTIALS_UPDATE", user=actor, request=request,
+                      entity_type="integration", entity_id=str(row.id), before=before, after=after)
+    await db.commit()
+    return after
 
 
 @router.get("")
@@ -129,7 +186,10 @@ async def test_integration(integration_id: uuid.UUID, db: DbSession, _: AdminUse
             test_data = await test_copernicus_integration(db, station_id=station_id)
             copernicus_status = str(test_data.get("status") or "FAILED")
             processing_error = test_data.get("processing_error")
-            if copernicus_status == "PROCESSED":
+            if copernicus_status == "AUTHENTICATED":
+                status = "COMPLETED"
+                detail = "Credenciales OAuth válidas. Prueba sin generar imágenes ni consumir unidades de procesamiento; no verifica el cupo disponible."
+            elif copernicus_status == "PROCESSED":
                 status = "COMPLETED"
                 detail = "Copernicus STAC, OAuth, imagen RGB y estadísticas espectrales están operativos."
             elif copernicus_status == "FAILED":

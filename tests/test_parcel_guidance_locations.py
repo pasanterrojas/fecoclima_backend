@@ -52,14 +52,32 @@ def test_valid_pixel_is_only_a_candidate_and_uses_server_owned_url():
     assert 'untrusted' not in str(result)
 
 
+def test_dated_reference_remains_usable_after_stage_change_and_between_20_and_45_days():
+    data = context()
+    data['satellite']['captured_at'] = (datetime.now(UTC) - timedelta(days=25)).isoformat()
+    data['inspection_point']['captured_at'] = data['satellite']['captured_at']
+    data['satellite']['data_is_stale'] = True
+    data['satellite']['analysis']['reliability'] = 'limitada'
+    data['satellite']['quality'] = {'quality_band': 'PREFERRED'}
+    data['soy_satellite_criteria'] = {'stage_differs_from_current': True, 'actionable': False}
+    candidate = field_review_candidate(data)
+    assert candidate and candidate['image_reference']['status'] == 'HISTORICAL_REFERENCE'
+    assert candidate['captured_at'] == data['satellite']['captured_at']
+    data['satellite']['cloud_percentage'] = 90
+    assert field_review_candidate(data) is None
+
+
 @pytest.mark.parametrize('change', ['reference', 'outside', 'stale', 'cloudy', 'old', 'limited', 'missing_age', 'no_attention', 'other_scene', 'invalid_coords'])
 def test_reference_missing_or_unreliable_evidence_cannot_create_a_visit_link(change):
     data = context()
     if change == 'reference': data['inspection_point']['method'] = 'interior_reference_only'
     elif change == 'outside': data['inspection_point']['longitude'] = -56
-    elif change == 'stale': data['satellite']['data_is_stale'] = True
+    elif change == 'stale':
+        data['satellite']['captured_at'] = (datetime.now(UTC) - timedelta(days=46)).isoformat()
+        data['inspection_point']['captured_at'] = data['satellite']['captured_at']
     elif change == 'cloudy': data['satellite']['cloud_percentage'] = 80
-    elif change == 'old': data['satellite']['analysis']['age_days'] = 30
+    elif change == 'old':
+        data['plot']['planting_date'] = datetime.now(UTC).date().isoformat()
     elif change == 'limited': data['satellite']['analysis']['reliability'] = 'limitada'
     elif change == 'missing_age': data['satellite'].pop('data_is_stale')
     elif change == 'no_attention': data['satellite']['analysis']['signals'] = [{'code': 'ndvi_state', 'level': 'positive'}]
@@ -129,7 +147,7 @@ async def test_widget_four_keeps_full_explanation_and_optional_visit_metadata(mo
     result = await plot_agents.interpret_plot(db, analysis, 'ORCHESTRATOR', window_hours=72)
     assert result['status'] == 'completed' and result['field_review']['maps_url'].startswith('https://www.google.com/maps/')
     prompt, sent = generated.call_args.args[:2]
-    assert '180 a 320 palabras' in prompt and 'CONTRATO DE SALIDA PRIORITARIO' in prompt
+    assert '80 a 130 palabras' in prompt and 'CONTRATO DE SALIDA PRIORITARIO' in prompt
     assert sent['satellite_evidence_basis']['specialist_viewed_image'] is True
     assert 'No se puede clasificar' in sent['parcel_fact_brief']['alert']
     assert 'disminuyó' in sent['parcel_fact_brief']['satellite']
@@ -138,3 +156,11 @@ async def test_widget_four_keeps_full_explanation_and_optional_visit_metadata(mo
     assert generated.call_args.kwargs['preserve_structured_output'] is True
     assert generated.call_args.kwargs['response_policy'] is None
     assert analysis.context == original
+
+    technical = await plot_agents.interpret_plot(db, analysis, 'ORCHESTRATOR', view_mode='technical', window_hours=72)
+    assert technical['view_mode'] == 'technical'
+    assert analysis.agent_results['ORCHESTRATOR:producer:72']['view_mode'] == 'producer'
+    assert analysis.agent_results['ORCHESTRATOR:technical:72']['view_mode'] == 'technical'
+    cached = await plot_agents.interpret_plot(db, analysis, 'ORCHESTRATOR', view_mode='producer', window_hours=72)
+    assert cached['view_mode'] == 'producer'
+    assert generated.await_count == 2  # Switching back uses the original explanation.

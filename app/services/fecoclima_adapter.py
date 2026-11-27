@@ -134,12 +134,12 @@ def _interpret_curl_result(
     return items, degraded, status_code
 
 
-def normalize_fecoclima_item(item: dict[str, Any], *, timezone: ZoneInfo = ASUNCION) -> dict[str, Any]:
+def normalize_fecoclima_item(item: dict[str, Any], *, timezone: ZoneInfo = ASUNCION, field_mapping: dict | None = None) -> dict[str, Any]:
     sampled_at = _timestamp(item.get("fechaMuestreo"), timezone)
     if sampled_at is None:
         raise ValueError("La respuesta no contiene fechaMuestreo válida")
     wind_dir = _number(item.get("windDir"))
-    return {
+    result = {
         "sampled_at": sampled_at,
         "source": "measured",
         "source_reference": "FECOCLIMA_API",
@@ -166,6 +166,24 @@ def normalize_fecoclima_item(item: dict[str, Any], *, timezone: ZoneInfo = ASUNC
         "leaf_sensor_value": _number(item.get("sensorHoja")),
         "raw_payload": item,
     }
+    from app.services.station_variables import VARIABLES
+    for field, spec in (field_mapping or {}).items():
+        if field not in VARIABLES or not isinstance(spec, dict):
+            continue
+        value = _number(item.get(spec.get('source_field')))
+        unit = spec.get('source_unit')
+        if value is not None:
+            if VARIABLES[field][2] == '°C' and unit == '°F':
+                value = (value - 32) * 5 / 9
+            elif VARIABLES[field][2] == 'm/s' and unit == 'km/h':
+                value /= 3.6
+            elif VARIABLES[field][2] == 'mm' and unit == 'in':
+                value *= 25.4
+            elif field == 'pressure_hpa' and unit == 'Pa':
+                value /= 100
+        result[field] = value
+    return result
+
 
 
 class FecoclimaAdapter:
@@ -294,14 +312,14 @@ class FecoclimaAdapter:
             raise last_error
         return []
 
-    async def fetch_range(self, guid: str, date_from: date, date_to: date, *, timezone: str = "America/Asuncion") -> list[dict[str, Any]]:
+    async def fetch_range(self, guid: str, date_from: date, date_to: date, *, timezone: str = "America/Asuncion", field_mapping: dict | None = None) -> list[dict[str, Any]]:
         local_tz = ZoneInfo(timezone)
         normalized: list[dict[str, Any]] = []
         for block in split_month_blocks(date_from, date_to):
             raw_items = await self.fetch_block(guid, block)
             for item in raw_items:
                 try:
-                    reading = normalize_fecoclima_item(item, timezone=local_tz)
+                    reading = normalize_fecoclima_item(item, timezone=local_tz, field_mapping=field_mapping)
                 except (ValueError, TypeError):
                     continue
                 local_date = reading["sampled_at"].astimezone(local_tz).date()

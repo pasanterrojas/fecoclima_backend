@@ -18,6 +18,9 @@ from app.services.water_balance import water_summary, compact_water_context, sta
 from app.services.orchestrator_outputs import WIDGET_LABELS, permitted_widgets, render_widgets, fallback_widgets
 from app.services.chat_context import widget_context, conversation_observations, irrigation_fallback
 from app.services.widget_text import compact_widget_result
+from app.services.soy_satellite_criteria import REVISION as SOY_SATELLITE_REVISION
+from app.services.soy_satellite_criteria import SOURCE as SOY_SATELLITE_SOURCE
+from app.services.soy_satellite_criteria import enrich_soy_context, evaluate_soy_satellite, soy_satellite_summary
 from app.services.parcel_language import PARCEL_LANGUAGE_REVISION, parcel_language_instruction, producer_voice_instruction
 from app.services.parcel_guidance import (
     field_review_candidate, guidance_response_contract, parse_guidance_response, satellite_plain_evidence,
@@ -160,8 +163,11 @@ def deterministic_summary(
             return ["Todavía no hay una imagen satelital procesada y válida para este polígono. Sin imagen no es posible localizar diferencias de vegetación."]
         lines = []
         if satellite:
+            soy_lines = soy_satellite_summary(context.get("soy_satellite_criteria") or evaluate_soy_satellite(context), technical=technical)
             ndvi = satellite.get("ndvi")
-            if ndvi is None:
+            if soy_lines:
+                lines.extend(soy_lines)
+            elif ndvi is None:
                 lines.append("La escena Sentinel-2 no tiene un NDVI válido para esta parcela.")
             else:
                 value = float(ndvi)
@@ -211,13 +217,17 @@ def deterministic_summary(
         return "\n\n".join(["**Agua en el suelo**", text, measurement(), "Compare la lectura con una referencia calibrada para el suelo y el cultivo.", *alert_evidence(),
                              "**Qué hacer:** compruebe la humedad del suelo en campo y revise que la regla use la misma unidad que el sensor antes de decidir el riego."])
 
+    from app.services.parcel_decision_support import decision_support
+    support = decision_support(context)
     output = ["**Cómo está su parcela**", level_message, *alert_evidence()]
+    if support['mode'] == 'CONTINGENCY':
+        output.extend(['**Qué puede hacer ahora**', *support['actions']])
     if context.get('water_balance'):
         output.append(water_summary(context['water_balance']))
     if purpose != "RAG_CROP":
         output.extend([f"Etapa del cultivo estimada por fecha de siembra: **{stage}** (confirmar en campo).", measurement(), forecast_message()])
     if level == "DATOS_INSUFICIENTES":
-        output.append("**Próximo paso:** revise primero las mediciones necesarias en Calidad de datos; mientras tanto puede examinar el cultivo y sus puntos de inspección, sin dar por normal el riesgo.")
+        output.append("**Próximo paso:** siga el plan de revisión indicado; la evaluación de enfermedades permanece parcial y no equivale a ausencia de riesgo.")
     elif level == "GRAVE":
         output.append("**Próximo paso:** inspeccione hoy la parcela y consulte con el técnico antes de elegir un tratamiento.")
     elif level == "MODERADA":
@@ -270,7 +280,8 @@ async def interpret_plot(
     revision = await _knowledge_revision(
         db, crop_id, rag_agent.id if rag_agent else (agent.id if agent else None)
     )
-    existing = (analysis.agent_results or {}).get(purpose)
+    audience_key = f"{purpose}:{view_mode}:{window_hours}"
+    existing = (analysis.agent_results or {}).get(audience_key) or (analysis.agent_results or {}).get(purpose)
     if not force and not question and existing and existing.get("status") == "completed" and version:
         if (
             existing.get("version_id") == str(version.id)
@@ -280,10 +291,12 @@ async def interpret_plot(
             and existing.get("window_hours") == window_hours
             and existing.get("language_revision") == PARCEL_LANGUAGE_REVISION
             and existing.get("reference_revision") == REFERENCE_REVISION
+            and (analysis.context.get('crop', {}).get('code') != 'SOJA'
+                 or existing.get("soy_satellite_revision") == SOY_SATELLITE_REVISION)
             and (purpose != "PHENOLOGY_ANALYSIS" or existing.get("water_criterion_revision") == "stage-water-v5")
         ):
             return compact_widget_result(existing, purpose, limit=2200 if purpose == "CROP_CHAT" else 1500, preserve_format=True)
-    context = dict(analysis.context)
+    context = enrich_soy_context(dict(analysis.context))
     if context.get('water_balance'):
         context['water_balance'] = compact_water_context(context['water_balance'])
     # La IA jamás recibe ventanas diferentes a la elegida: evita comparaciones
@@ -323,6 +336,10 @@ async def interpret_plot(
         context["rag_status"] = "UNAVAILABLE"
     chunks = reference_fragments(context['crop'].get('code', ''),
         ' '.join([context['phenology'].get('stage_code') or '', question or QUESTIONS.get(purpose, purpose)]), limit=6) + chunks
+    context['station_capabilities_policy'] = 'station_scope describe límites del equipo o de su integración; measurement_incidents describe lecturas que requieren revisión. No llame avería a un sensor no reportado, ni invente que esté instalado o ausente. Mantenga la evaluación parcial y las reglas publicadas.'
+    from app.services.parcel_decision_support import decision_support
+    context['decision_support'] = decision_support(context)
+    context['contingency_policy'] = 'Priorice las acciones y señales trazables de decision_support cuando el riesgo sea parcial. No termine solo en datos faltantes. No atribuya a la parcela sensores de otra estación ni supuestas similitudes no validadas. Pronóstico es estimación; monitoreo documental no es diagnóstico. Preserve el nivel de riesgo calculado.'
     context['reference_policy'] = REFERENCE_POLICY
     context['reference_revision'] = REFERENCE_REVISION
     if chunks:
@@ -334,8 +351,11 @@ async def interpret_plot(
     context["agent_purpose"] = purpose
     context["view_mode"] = view_mode
     context["allowed_widgets"] = allowed
-    context["previous_widget_interpretations"] = widget_context(analysis.agent_results or {}, window_hours)
+    context["previous_widget_interpretations"] = widget_context({key: value for key, value in (analysis.agent_results or {}).items() if ":" not in key and value.get("view_mode", "producer") == view_mode}, window_hours)
     context["previous_widget_interpretations"].pop(purpose, None)
+    if purpose in {"ORCHESTRATOR", "SATELLITE_ANALYSIS", "PHENOLOGY_ANALYSIS", "RAG_CROP", "DISEASE_ANALYSIS"}:
+        context["field_review_candidate"] = field_review_candidate(context)
+        context.pop("inspection_point", None)
     if purpose == "ORCHESTRATOR":
         selected_window = context["windows"][str(window_hours)]
         context["parcel_fact_brief"] = {
@@ -347,8 +367,6 @@ async def interpret_plot(
             }.get(selected_window.get("level"), "No se puede clasificar el riesgo con los datos disponibles; no equivale a ausencia de alerta."),
             "satellite": satellite_plain_evidence(context),
         }
-        context["field_review_candidate"] = field_review_candidate(context)
-        context.pop("inspection_point", None)
     if purpose in {"ORCHESTRATOR", "PHENOLOGY_ANALYSIS"}:
         context["satellite_fact_brief"] = satellite_plain_evidence(context)
         satellite_result = (analysis.agent_results or {}).get("SATELLITE_ANALYSIS") or {}
@@ -380,6 +398,10 @@ async def interpret_plot(
             "scope": "User photographs; species and location are not established by the registered crop.",
         }
     sources = [{"document": row["document"], "page_or_section": row.get("page_or_section")} for row in chunks]
+    if context.get("soy_satellite_criteria"):
+        sources.append({"document": SOY_SATELLITE_SOURCE,
+                        "page_or_section": "Indices; Indice de Clorofila; Indice de Humedad"})
+        context["sources"] = sources
     started = datetime.now(UTC)
     result = {
         "markdown": deterministic_summary(context, purpose, question=question, view_mode=view_mode),
@@ -396,6 +418,7 @@ async def interpret_plot(
         "knowledge_revision": str(revision),
         "language_revision": PARCEL_LANGUAGE_REVISION,
         "reference_revision": REFERENCE_REVISION,
+        "soy_satellite_revision": SOY_SATELLITE_REVISION,
         **({"water_criterion_revision": "stage-water-v5"} if purpose == "PHENOLOGY_ANALYSIS" else {}),
         "allowed_widgets": context["allowed_widgets"],
     }
@@ -438,9 +461,14 @@ async def interpret_plot(
                    "El historial de agua desde la siembra es independiente de esa ventana. Usa solo cifras ya calculadas. "
                    "Compara estimaciones del tiempo solo en el widget de predicción y si cambia una decisión, sin explicar sus métodos.")
                 + '\n' + REFERENCE_POLICY
+                + "\nPara soja, usa soy_satellite_criteria calculado por Python como criterio fenológico "
+                  "prioritario frente a umbrales satelitales genéricos. No recalcules sus rangos ni resuelvas "
+                  "source_conflicts inventando umbrales. La etapa corresponde a la captura, no necesariamente a hoy. "
+                  "Si actionable es falso, presenta la señal como antecedente limitado, sin justificar una intervención. "
+                  "No conviertas una señal crítica orientativa en enfermedad, falta de nitrógeno o pérdida confirmada. "
                 + producer_voice_instruction(view_mode, purpose)
                 + parcel_language_instruction(view_mode, purpose)
-                + (guidance_response_contract(allowed if restricted else None) if purpose == "ORCHESTRATOR" else ""),
+                + (guidance_response_contract(allowed if restricted else None) if purpose in {"ORCHESTRATOR", "SATELLITE_ANALYSIS", "PHENOLOGY_ANALYSIS", "RAG_CROP", "DISEASE_ANALYSIS"} else ""),
                 context,
                 question or QUESTIONS.get(purpose, QUESTIONS["ORCHESTRATOR"]),
                 version.model,
@@ -452,11 +480,11 @@ async def interpret_plot(
                 # a completed explanation or dropping its final sections.
                 response_policy=None,
                 provider=version.provider or "OPENAI",
-                preserve_structured_output=purpose == "ORCHESTRATOR",
+                preserve_structured_output=purpose in {"ORCHESTRATOR", "SATELLITE_ANALYSIS", "PHENOLOGY_ANALYSIS", "RAG_CROP", "DISEASE_ANALYSIS"},
             )
             usage = generated.get("usage") or {}
             if not generated.get("fallback"):
-                if purpose == "ORCHESTRATOR":
+                if purpose in {"ORCHESTRATOR", "SATELLITE_ANALYSIS", "PHENOLOGY_ANALYSIS", "RAG_CROP", "DISEASE_ANALYSIS"}:
                     guidance = parse_guidance_response(generated["markdown"], context, allowed if restricted else None)
                     result.update(guidance)
                     generated["markdown"] = guidance["markdown"]
@@ -473,6 +501,15 @@ async def interpret_plot(
             usage = getattr(exc, "usage", {})
             result["fallback_reason"] = provider_fallback_reason(exc)
             result["provider_status"] = getattr(exc, "status_code", None)
+    candidate = context.get("field_review_candidate")
+    permits_visit = not restricted or bool({"diagnosis", "satellite"} & set(allowed))
+    if (permits_visit and candidate and candidate.get("spectral_neighborhood")
+            and candidate.get("field_checks") and not result.get("field_review")):
+        result["field_review"] = {
+            **candidate,
+            "reason": "La imagen registra un grupo de píxeles con señal baja para la etapa del cultivo. Compare este lugar con una zona cercana de mejor aspecto.",
+            "check": " ".join(candidate["field_checks"][:2]),
+        }
     full_markdown = result["markdown"]
     result = compact_widget_result(result, purpose, limit=2200 if purpose == "CROP_CHAT" else 1500, preserve_format=True)
     run = AIAgentRun(
@@ -496,6 +533,6 @@ async def interpret_plot(
     )
     db.add(run)
     if not question:
-        analysis.agent_results = {**(analysis.agent_results or {}), purpose: result}
+        analysis.agent_results = {**(analysis.agent_results or {}), purpose: result, audience_key: result}
     await db.flush()
     return result

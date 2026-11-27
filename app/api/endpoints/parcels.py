@@ -10,7 +10,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from sqlalchemy import select, func, text
+from sqlalchemy import String, select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser, DbSession, require_csrf
@@ -38,6 +38,8 @@ from app.services.plot_configuration import configure_plot
 from app.services.plot_pipeline import build_plot_analysis
 from app.services.plot_satellite_context import plot_satellite_context, plot_optical_history, prepare_selected_observation
 from app.services.serialization import model_dict
+from app.services.satellite_errors import satellite_job_failure
+from app.services.soy_satellite_criteria import enrich_soy_context
 from app.services.widget_recovery import recover_analysis_widget_text
 
 router = APIRouter(prefix="/parcels", tags=["Inteligencia por parcela"], dependencies=[Depends(require_csrf)])
@@ -245,6 +247,11 @@ async def latest_analysis(plot_id: UUID, db: DbSession, actor: CurrentUser) -> d
         return None
     result = model_dict(row, exclude={"created_by"})
     result['agent_results'] = await recover_analysis_widget_text(db, row)
+    from app.services.parcel_decision_support import decision_support, producer_alert
+    from app.services.satellite_reference import satellite_reference
+    result['context'] = {**result['context'], 'decision_support': decision_support(result['context']),
+                         'producer_alert': producer_alert(result['context']),
+                         'satellite_reference': satellite_reference(result['context'], now=datetime.now(UTC))}
     return result
 
 
@@ -359,18 +366,18 @@ async def parcel_satellite_status(plot_id: UUID, db: DbSession, actor: CurrentUs
         BackgroundJob.payload == {'plot_id': str(plot.id)},
     ).order_by(BackgroundJob.created_at.desc()).limit(1))
     pending = bool(job and job.status in {'PENDING', 'RUNNING'})
-    failed = bool(job and (job.status in {'FAILED', 'CANCELLED'} or
-                          ((job.result or {}).get('sentinel_2') or {}).get('status') == 'UNAVAILABLE'))
+    failure = satellite_job_failure(job)
     history = await plot_optical_history(db, plot)
     count = len(history)
     history_message = (((job.result or {}).get('sentinel_2') or {}).get('history_message')) if job else None
     return {
-        'status': 'PROCESSING' if pending else 'FAILED' if failed else 'AVAILABLE' if satellite else 'NO_VALID_SCENE',
+        'status': 'PROCESSING' if pending else 'FAILED' if failure else 'AVAILABLE' if satellite else 'NO_VALID_SCENE',
+        'error_code': failure['error_code'] if failure and not pending else None,
         'satellite': satellite, 'radar': radar,
         'history_count': count, 'history_limit': 3,
         'job_status': job.status if job else None,
         'message': f'Buscando las 3 imágenes más recientes del polígono: {count}/3 disponibles.' if pending else
-                   'Copernicus no pudo completar la búsqueda. Se conservan las imágenes anteriores; puede volver a intentar.' if failed else
+                   failure['message'] + (' Se conservan las imágenes anteriores.' if satellite else '') if failure else
                    history_message or f'{count} de 3 imágenes con indicadores disponibles para su parcela.' if satellite else
                    'No hay valores satelitales válidos disponibles para esta parcela.',
     }
@@ -419,10 +426,10 @@ async def sync_analysis_satellite(analysis_id: UUID, db: DbSession, actor: Curre
             and old_radar == (radar or {})):
         return {'updated': False, 'analysis': {**model_dict(analysis, exclude={'created_by'}),
                                              'agent_results': await recover_analysis_widget_text(db, analysis)}}
-    analysis.context = {**current, 'satellite': satellite, 'radar': radar, 'inspection_point': point,
-                        'satellite_loaded_at': datetime.now(UTC).isoformat()}
+    analysis.context = enrich_soy_context({**current, 'satellite': satellite, 'radar': radar, 'inspection_point': point,
+                        'satellite_loaded_at': datetime.now(UTC).isoformat()})
     analysis.agent_results = {key: value for key, value in (analysis.agent_results or {}).items()
-                              if key not in {'RAG_CROP', 'CROP_ANALYSIS', 'DISEASE_ANALYSIS', 'SATELLITE_ANALYSIS', 'ORCHESTRATOR'}}
+                              if key.split(':')[0] not in {'RAG_CROP', 'CROP_ANALYSIS', 'DISEASE_ANALYSIS', 'SATELLITE_ANALYSIS', 'PHENOLOGY_ANALYSIS', 'ORCHESTRATOR'}}
     await db.commit()
     await db.refresh(analysis)
     return {'updated': True, 'analysis': {**model_dict(analysis, exclude={'created_by'}),
@@ -686,12 +693,36 @@ async def alert_deliveries(plot_id: UUID, db: DbSession, actor: CurrentUser) -> 
 @router.post("/analyses/{analysis_id}/reports")
 async def create_plot_report(analysis_id: UUID, db: DbSession, actor: CurrentUser) -> dict:
     analysis = await _analysis(db, analysis_id, actor)
+    from app.services.consultation_model import REVISION
+    import hashlib
+    import json
+    await db.refresh(analysis, with_for_update=True)
+    # A newly selected scene, interpretation or conversation requires a fresh PDF.
+    conversations = (await db.scalars(select(PlotConversation).where(
+        PlotConversation.analysis_id == analysis.id).order_by(PlotConversation.created_at))).all()
+    evidence_key = hashlib.sha256(json.dumps({
+        "context": analysis.context, "interpretations": analysis.agent_results,
+        "conversations": [row.messages for row in conversations],
+    }, sort_keys=True, default=str).encode()).hexdigest()
+    # Reuse this model's existing work for the same evidence.
+    row = await db.scalar(select(PlotReport).where(
+        PlotReport.analysis_id == analysis.id,
+        PlotReport.status.in_(["PENDING", "RUNNING", "COMPLETED"]),
+        select(BackgroundJob.id).where(
+            BackgroundJob.job_type == "PLOT_REPORT",
+            BackgroundJob.payload["report_id"].as_string() == func.cast(PlotReport.id, String),
+            BackgroundJob.payload["model_revision"].as_string() == REVISION,
+            BackgroundJob.payload["evidence_key"].as_string() == evidence_key,
+        ).exists(),
+    ).order_by(PlotReport.created_at.desc()).limit(1))
+    if row and (row.status != "COMPLETED" or row.storage_path and Path(row.storage_path).is_file()):
+        return model_dict(row, exclude={"storage_path"})
     row = PlotReport(analysis_id=analysis.id, created_by=actor.id)
     db.add(row)
     await db.flush()
     await db.refresh(row)
-    await db.commit()
-    await enqueue_unique(db, "PLOT_REPORT", {"report_id": str(row.id)}, priority=50)
+    await enqueue_unique(db, "PLOT_REPORT", {"report_id": str(row.id), "client_model": True,
+                                             "model_revision": REVISION, "evidence_key": evidence_key}, priority=50)
     return model_dict(row, exclude={"storage_path"})
 
 

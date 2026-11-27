@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from shapely.geometry import Point, shape
 
 from app.services.orchestrator_outputs import parse_widget_outputs, render_widgets
+from app.services.soy_satellite_criteria import REVISION, evaluate_soy_satellite, soy_satellite_summary
+from app.services.satellite_reference import satellite_reference
 
 
 def field_review_candidate(context: dict) -> dict | None:
@@ -16,13 +18,36 @@ def field_review_candidate(context: dict) -> dict | None:
     satellite = context.get('satellite') or {}
     analysis = satellite.get('analysis') or {}
     point = context.get('inspection_point') or {}
-    if point.get('method') != 'lowest_valid_ndvi_pixel':
+    reference_use = satellite_reference(context, now=datetime.now(UTC))
+    if not reference_use['eligible']:
         return None
-    if satellite.get('data_is_stale') is not False or analysis.get('reliability') not in {'alta', 'media'}:
+    criteria = context.get('soy_satellite_criteria') or evaluate_soy_satellite(context)
+    if criteria and criteria.get('revision') and criteria['revision'] != REVISION:
+        criteria = evaluate_soy_satellite(context)
+    checks = []
+    spectral = False
+    if criteria and criteria.get('actionable'):
+        eligible = {row['index']: row for row in criteria.get('evaluations', [])
+                    if row['status'] != 'NO_DATA'}
+        for candidate in point.get('spectral_candidates') or []:
+            row = eligible.get(candidate.get('index'))
+            if (row and candidate.get('method') == 'spectral_low_neighborhood'
+                    and isinstance(candidate.get('value'), (int, float))
+                    and candidate['value'] < row['attention_below']
+                    and candidate.get('minimum_neighbor_pixels', 0) >= 9):
+                point = {**candidate, 'captured_at': point.get('captured_at'), 'ndvi': candidate.get('value')}
+                checks = row['field_checks']
+                spectral = True
+                break
+    if point.get('method') not in {'lowest_valid_ndvi_pixel', 'spectral_low_neighborhood'}:
+        return None
+    historical_quality = (reference_use['status'] == 'HISTORICAL_REFERENCE'
+                          and (satellite.get('quality') or {}).get('quality_band') in {'PREFERRED', 'ACCEPTABLE'})
+    if analysis.get('reliability') not in {'alta', 'media'} and not historical_quality:
         return None
     if analysis.get('geometry_mode') != 'polygon':
         return None
-    if not any(signal.get('level') == 'attention' for signal in analysis.get('signals') or []):
+    if not spectral and not any(signal.get('level') == 'attention' for signal in analysis.get('signals') or []):
         return None
     if not point.get('captured_at') or point['captured_at'] != satellite.get('captured_at'):
         return None
@@ -36,12 +61,11 @@ def field_review_candidate(context: dict) -> dict | None:
         if captured.tzinfo is None:
             captured = captured.replace(tzinfo=UTC)
         current_age = (datetime.now(UTC) - captured).total_seconds() / 86400
-        if current_age < 0 or current_age > thresholds.get('max_age_days', 20):
+        if current_age < 0 or current_age > reference_use['max_age_days']:
             return None
     except (KeyError, TypeError, ValueError):
         return None
-    for value, maximum in ((satellite.get('cloud_percentage'), thresholds.get('max_reliable_cloud_percentage')),
-                           (analysis.get('age_days'), thresholds.get('max_age_days'))):
+    for value, maximum in ((satellite.get('cloud_percentage'), thresholds.get('max_reliable_cloud_percentage', 30)),):
         if value is not None and maximum is not None and value > maximum:
             return None
     try:
@@ -53,6 +77,9 @@ def field_review_candidate(context: dict) -> dict | None:
     return {
         'latitude': lat, 'longitude': lon, 'captured_at': point['captured_at'],
         'maps_url': f'https://www.google.com/maps/search/?api=1&query={lat:.7f},{lon:.7f}',
+        'field_checks': checks,
+        'image_reference': reference_use,
+        'spectral_neighborhood': spectral,
         'basis': 'Punto de menor señal de vegetación. No demuestra daño ni una causa; requiere una razón adicional para visitar.',
     }
 
@@ -60,7 +87,7 @@ def field_review_candidate(context: dict) -> dict | None:
 def guidance_response_contract(allowed: list[str] | None = None) -> str:
     body = ('"widgets":{clave:texto}' if allowed is not None else '"markdown":"explicación completa en Markdown"')
     return (
-        '\nCONTRATO DE SALIDA PRIORITARIO PARA EL WIDGET 4: Devuelve únicamente un objeto JSON {'
+        '\nCONTRATO DE SALIDA PRIORITARIO PARA ESTE WIDGET: Devuelve únicamente un objeto JSON {'
         + body + ',"field_review":{"recommended":false,"reason":"","check":""}}. '
         'Los textos interiores son lenguaje natural, nunca instrucciones técnicas. '
         + ('Solo se admiten estas claves en widgets: ' + ', '.join(allowed) + '. ' if allowed is not None else '')
@@ -116,6 +143,9 @@ def satellite_plain_evidence(context: dict) -> str:
     satellite = context.get('satellite') or {}
     if not satellite:
         return 'No hay una imagen válida de esta parcela para explicar el estado de la vegetación.'
+    soy_lines = soy_satellite_summary(context.get('soy_satellite_criteria') or evaluate_soy_satellite(context), technical=context.get("view_mode") == "technical")
+    if soy_lines:
+        return ' '.join(soy_lines)
     analysis = satellite.get('analysis') or {}
     messages = []
     translations = {

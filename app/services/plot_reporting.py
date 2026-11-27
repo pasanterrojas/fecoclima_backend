@@ -71,11 +71,18 @@ async def generate_plot_report(db, report_id, *, client_model: bool = False) -> 
     report.status = "RUNNING"
     await db.commit()
     try:
-        result = await interpret_plot(
-            db, analysis, "PDF_REPORT", window_hours=analysis.context.get("selected_window_hours", 72)
-        )
-        _, version = await select_agent_version(db, UUID(analysis.context["crop"]["id"]), "PDF_REPORT")
-        template = version.html_template if version and not client_model else None
+        if client_model:
+            from app.services.consultation_model import technical_report_narrative
+            narrative, sources = technical_report_narrative(analysis)
+            result = {"markdown": narrative, "sources": sources}
+            template = None
+        else:
+            result = await interpret_plot(
+                db, analysis, "PDF_REPORT", view_mode="technical",
+                window_hours=analysis.context.get("selected_window_hours", 72)
+            )
+            _, version = await select_agent_version(db, UUID(analysis.context["crop"]["id"]), "PDF_REPORT")
+            template = version.html_template if version else None
         from app.services.consultation_report import consultation_assets
         images, resources, messages = await consultation_assets(db, analysis)
         pdf = await asyncio.to_thread(

@@ -910,6 +910,8 @@ async def test_open_portal_has_full_workflow_without_account_and_isolates_browse
             for path in (f"/{parcel['id']}/analyses/latest", f"/analyses/{analysis['id']}/chat", f"/{parcel['id']}/satellite/history"):
                 assert (await stranger.get('/public/parcels' + path)).status_code == 404
             assert (await stranger.get(url)).status_code == 404
+            assert (await stranger.get(f"/public/parcels/reports/{report.json()['id']}")).status_code == 404
+            assert (await stranger.get(f"/public/parcels/reports/{report.json()['id']}/file")).status_code == 404
             assert (await stranger.delete(f"/public/parcels/{parcel['id']}")).status_code == 404
         for offset in (0.001,0.002):
             item = copy.deepcopy(payload(crop.id))
@@ -997,7 +999,7 @@ async def test_client_sources_water_context_and_admin_consultation_reports(setup
     downloaded = await client.get(f"/admin/consultation-reports/files/{generated.json()['id']}")
     assert downloaded.status_code == 200 and downloaded.content.startswith(b"%PDF-")
     text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(downloaded.content)).pages)
-    assert "Informe de consulta técnica realizada" in text and "MODELO ANTERIOR" not in text
+    assert "Informe de consulta técnica realizada" in " ".join(text.split()) and "MODELO ANTERIOR" not in text
     assert (await db.get(PlotReport, generated.json()["id"])).analysis_id == analysis["id"] or str(
         (await db.get(PlotReport, generated.json()["id"])).analysis_id
     ) == analysis["id"]
@@ -1090,3 +1092,31 @@ async def test_agents_receive_reviewed_sources_and_water_even_if_vector_retrieva
     assert "no para repetirlas al lector" in captured["prompt"]
     assert "No incluyas pronóstico" in captured["prompt"]
     assert "Contrasta el pronóstico Open-Meteo" not in captured["prompt"]
+
+
+async def test_technical_report_reuses_same_evidence_without_model_calls(setup, monkeypatch):
+    from app.db.models import BackgroundJob
+    from app.services import plot_agents
+    from uuid import UUID
+
+    db, user, crop, station, client = setup
+    parcel = (await client.post('/parcels', json=payload(crop.id))).json()
+    analysis = (await client.post(f"/parcels/{parcel['id']}/analyses")).json()
+    route = f"/parcels/analyses/{analysis['id']}/reports"
+    first = await client.post(route)
+    assert first.status_code == 200, first.text
+    assert (await client.post(route)).json()['id'] == first.json()['id']
+    job = await db.scalar(select(BackgroundJob).where(
+        BackgroundJob.payload['report_id'].as_string() == first.json()['id']))
+    assert job.payload['client_model'] is True
+
+    async def forbidden_call(*args, **kwargs):
+        raise AssertionError('El modelo de consulta no debe comprar otra interpretación')
+    monkeypatch.setattr(plot_agents, 'interpret_plot', forbidden_call)
+    await generate_plot_report(db, UUID(first.json()['id']), client_model=True)
+    assert (await client.get(f"/parcels/reports/{first.json()['id']}/file")).content.startswith(b'%PDF-')
+    assert (await client.post(route)).json()['id'] == first.json()['id']
+    saved = await db.get(PlotAnalysis, UUID(analysis['id']))
+    saved.context = {**saved.context, 'limitations': ['Nueva evidencia: actualizar consulta']}
+    await db.commit()
+    assert (await client.post(route)).json()['id'] != first.json()['id']

@@ -4,6 +4,8 @@ A preview plot promoted to a private parcel keeps its observations and job.
 Only observations explicitly processed for the CURRENT geometry may enter AI context.
 """
 from __future__ import annotations
+
+from app.services.satellite import OPTICAL_PROVIDERS
 from datetime import datetime
 from uuid import UUID
 import math
@@ -20,9 +22,9 @@ async def plot_optical_history(db: AsyncSession, plot: Plot) -> list[dict]:
     """Previously processed scenes for the current geometry, with private media URLs."""
     rows = await db.stream_scalars(select(SatelliteObservation).where(
         SatelliteObservation.plot_id == plot.id,
-        SatelliteObservation.provider == 'COPERNICUS_DATA_SPACE_SENTINEL_2_L2A',
+        SatelliteObservation.provider.in_(OPTICAL_PROVIDERS),
         SatelliteObservation.raw_payload['processing_geometry'] == plot.geojson,
-    ).order_by(SatelliteObservation.captured_at.desc(), SatelliteObservation.created_at.desc(), SatelliteObservation.id.desc()).execution_options(yield_per=30))
+    ).order_by(SatelliteObservation.raw_payload['coverage_selected_at'].as_string().desc().nullslast(), SatelliteObservation.captured_at.desc(), SatelliteObservation.created_at.desc(), SatelliteObservation.id.desc()).execution_options(yield_per=30))
     history = []
     async for row in rows:
         if (row.raw_payload or {}).get('processing_geometry') != plot.geojson:
@@ -48,7 +50,7 @@ async def prepare_selected_observation(db: AsyncSession, plot: Plot, observation
     The downloaded files are immutable per observation and stay in satellite storage.
     """
     row = await db.get(SatelliteObservation, observation_id)
-    if not row or row.provider != 'COPERNICUS_DATA_SPACE_SENTINEL_2_L2A' or (row.raw_payload or {}).get('processing_geometry') != plot.geojson:
+    if not row or row.provider not in OPTICAL_PROVIDERS or (row.raw_payload or {}).get('processing_geometry') != plot.geojson:
         raise ValueError('La imagen seleccionada no corresponde al polígono actual. Actualice las imágenes y seleccione otra.')
     if row.plot_id == plot.id:
         return row.id
@@ -75,10 +77,10 @@ async def prepare_selected_observation(db: AsyncSession, plot: Plot, observation
 async def plot_satellite_context(db: AsyncSession, plot: Plot, reference: datetime | None = None, *, observation_id: UUID | None = None):
     optical_rows = list((await db.scalars(select(SatelliteObservation).where(
         SatelliteObservation.plot_id == plot.id,
-        SatelliteObservation.provider == 'COPERNICUS_DATA_SPACE_SENTINEL_2_L2A',
+        SatelliteObservation.provider.in_(OPTICAL_PROVIDERS),
         *((SatelliteObservation.id == observation_id,) if observation_id else ()),
         *((SatelliteObservation.captured_at <= reference,) if reference else ()),
-    ).order_by(SatelliteObservation.captured_at.desc()).limit(30))).all())
+    ).order_by(SatelliteObservation.raw_payload['coverage_selected_at'].as_string().desc().nullslast(), SatelliteObservation.captured_at.desc()).limit(30))).all())
     def has_values(row: SatelliteObservation) -> bool:
         values = list(((row.raw_payload or {}).get('indices') or {}).values()) + [row.ndvi, row.ndmi, row.ndwi]
         return any(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) for value in values)

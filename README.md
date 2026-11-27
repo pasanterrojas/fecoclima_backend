@@ -8,7 +8,23 @@ El portal ahora parte del polígono, el cultivo y la fecha de siembra. Ofrece vi
 
 Consulte [la guía de arquitectura, configuración, API y migración](docs/PARCEL_INTELLIGENCE.md). Para activar esta versión se requieren la migración `0006_plot_intelligence`, el seed de agentes/roles y las nuevas dependencias del backend. La consulta anterior por estación se conserva en `/fecoclima-ia/clima`.
 
-Al dibujar un polígono se inicia automáticamente la búsqueda en Copernicus. En polígonos existentes, el botón **Traer imágenes de Copernicus** solicita una búsqueda nueva, y el navegador sigue su procesamiento hasta mostrar el resultado. Cada trabajo procesa la escena válida más reciente y busca otras dos en días UTC anteriores, con los mismos controles de calidad del polígono. Se descargan imágenes e indicadores para las tres fechas; no se limita a consultar escenas que ya estaban almacenadas. Si no hay tres escenas válidas en el período configurado o el proveedor falla, se conserva lo descargado y se informa el resultado parcial. Las consultas por polígono y `/parcels/{id}/satellite/history` muestran las tres escenas utilizables más recientes para la geometría actual. Una escena nueva desplaza a la más antigua de la vista, sin borrar observaciones ni archivos.
+Al dibujar un polígono se inicia automáticamente la búsqueda de imágenes Sentinel-2. Cada trabajo obtiene la escena válida más reciente y busca otras dos en días UTC anteriores, reutilizando las adquisiciones ya procesadas para esa geometría. El navegador sigue el trabajo hasta mostrar el resultado. Si no hay tres escenas válidas o el proveedor falla, se conserva lo descargado y se informa el resultado parcial. Las consultas por polígono y `/parcels/{id}/satellite/history` muestran las tres escenas utilizables más recientes para la geometría actual. Una escena nueva desplaza a la más antigua de la vista, sin borrar observaciones ni archivos.
+
+### Procesamiento óptico sin créditos de Sentinel Hub
+
+Los análisis de **soja** incorporan `soy_satellite_criteria`, calculado en Python a partir de `docs/Indices Satelitales - Soja - para IA.xlsx` (revisión `soy-workbook-2026-11-26-v1`, con hash y celdas de origen). Se usa SAVI de VE a V4 (crítico <0,3), NDVI de V5 a V9 (crítico <0,4; atención <0,5), NDRE de R1 a R7 (crítico <0,2) y NDMI de V5 a R7 (crítico <0,1). R8, cosecha y el ciclo terminado no reciben estas alarmas. La etapa se estima para la **fecha de captura**, usando la siembra y el calendario publicado; las fechas del ejemplo de 2024 no se aplican a las parcelas. La calidad insuficiente, una imagen antigua o un cambio de etapa impiden usar la señal como justificación de una intervención actual.
+
+Las contradicciones del Excel quedan explícitas: NDVI <0,4 en la tabla frente a <0,45 en el texto; rango NDRE 0,3–0,6 frente a un óptimo textual >0,65–0,7. Se priorizan las celdas tabuladas, sin inventar rangos para los intervalos no definidos ni convertir los colores de la leyenda en diagnósticos. Las causas y listas de inspección son hipótesis de campo. El criterio llega a las interpretaciones, chat, síntesis y respaldo determinístico; no altera el nivel calculado de las seis condiciones meteorológicas. El libro se conserva como fuente local, sin necesitar generar embeddings para aplicar sus reglas.
+
+`SATELLITE_PROCESSING_BACKEND=OPEN_DATA` activa las bandas Sentinel-2 L2A de la colección pública `sentinel-2-c1-l2a` de Earth Search (Element 84/AWS). No necesita cuenta AWS, credenciales Copernicus ni unidades de procesamiento de Sentinel Hub. El servidor consulta el rectángulo y las fechas, lee ventanas COG por HTTP, aplica la escala y el offset radiométricos declarados por cada banda, enmascara nubes/SCL y el polígono, y calcula RGB, diez índices, estadísticas y el punto de inspección localmente. La resolución objetivo es 10 m, respetando las bandas nativas de 10/20 m; se limita la cuadrícula a 1024 píxeles por lado de forma predeterminada.
+
+La activación implica enviar la ubicación aproximada (bbox) y las fechas a Earth Search. Requiere autorización para usar ese proveedor; no se envían nombres, cédulas, conversaciones ni secretos. El valor predeterminado sigue siendo `SENTINEL_HUB` para no cambiar silenciosamente el destinatario de ubicaciones de instalaciones existentes. Los productos nuevos usan el proveedor `SENTINEL_2_L2A_OPEN_DATA` y conservan su atribución; el histórico, los enlaces privados y el análisis admiten ambos proveedores.
+
+La caché persistente de `/data/satellite/open-data` se comparte entre sesiones y workers para la misma geometría, escena, versión y resolución, con bloqueo de archivo y manifiesto publicado al completar los productos. Las escenas nubladas solo requieren leer SCL y también se cachean. Las fallas y búsquedas sin resultados tienen una pausa persistente de 30 minutos (`SATELLITE_OPEN_DATA_RETRY_MINUTES`), incluso ante solicitudes manuales repetidas. Se conserva la última escena válida durante una interrupción. No se garantiza una adquisición nueva si el satélite no pasó o las nubes impiden observar la parcela.
+
+El scheduler satelital tiene su propio intervalo (`SATELLITE_REFRESH_HOURS=24`); ya no se ejecuta con cada sincronización meteorológica de 30 minutos. La actualización normal respeta la caché y reutiliza el histórico descargado. `SATELLITE_RADAR_ENABLED=false` evita consumir el cupo de Sentinel Hub con radar: Sentinel-1 necesita su propio procesamiento y no se sustituye por índices ópticos. Las observaciones radar anteriores se conservan.
+
+Para activar el modo abierto después de autorizar el proveedor, configure las variables de `.env.example`, instale las dependencias actualizadas o reconstruya **api, worker y scheduler**, y establezca `SATELLITE_PROCESSING_BACKEND=OPEN_DATA`. No requiere cambios en el esquema de la base. Conserve el volumen `/data` y su respaldo. No hay cargos por solicitudes de procesamiento de Sentinel Hub en este modo; el cómputo, almacenamiento y tráfico del servidor siguen dependiendo de la infraestructura contratada.
 
 Al pulsar **Analizar**, el cliente envía `satellite_observation_id` junto con `window_hours` a `/parcels/{id}/analyses` (o su variante pública). El servidor valida que la escena corresponda al polígono y construye el contexto IA con su imagen, fecha e indicadores. `context.satellite_selection` registra la elección, que no puede ser sustituida por una sincronización automática posterior. Los clientes que omiten el identificador conservan el comportamiento de utilizar la última escena disponible. Si se redibuja una parcela existente, una escena de vista previa autorizada del mismo navegador se conserva también en el histórico de la parcela, manteniendo el registro original.
 
@@ -212,3 +228,57 @@ En **Libreta de direcciones → Vincular parcelas**, administración asigna una 
 Cada alerta requiere `station_id`. Se calcula la intersección geométrica real con el polígono de cobertura de esa estación o su radio configurado. Los análisis automáticos se limitan a parcelas activas cubiertas. Cada mensaje se prepara exclusivamente con las parcelas y análisis del destinatario; los contactos no reciben datos de otras parcelas. La entrega vuelve a validar consentimiento, vínculo y cobertura actual. Borrar una parcela, moverla fuera de cobertura o retirar el vínculo cancela mensajes pendientes que la incluyan.
 
 Se deduplican episodios por contacto y canal. Si una persona vincula su parcela o Telegram mientras continúa un episodio, puede recibirlo una vez sin repetirlo a los contactos ya avisados. La simulación muestra destinatarios previstos, canales y parcelas; no crea entregas. Pruebas específicas: `tests/test_notification_audience.py`.
+
+
+Las interpretaciones de parcelas se conservan por propósito, vista (`producer`/`technical`)
+y ventana horaria, además de la clave del último resultado para compatibilidad. Cambiar
+la vista reutiliza su resultado vigente; actualizar manualmente permite regenerarlo.
+La vista Productor oculta tablas de índices y usa una explicación breve; Técnico conserva
+los indicadores, las fuentes y el detalle. La nueva revisión de lenguaje invalida las
+interpretaciones anteriores al solicitar una explicación.
+
+El procesamiento OPEN_DATA v2 guarda candidatos de revisión para SAVI, NDVI, NDRE y NDMI
+cuando un bloque completo de 3×3 muestras válidas queda bajo el umbral documental.
+No representa una delimitación de daño ni nueve píxeles nativos independientes: la grilla
+puede estar remuestreada. Para soja se selecciona solo un índice aplicable a la etapa de
+captura, con calidad y vigencia verificadas y etapa compatible con la actual. Un promedio
+saludable no oculta una señal localizada. El punto debe estar dentro del polígono y la
+fecha debe coincidir con la escena del análisis. El servidor construye el enlace de Google
+Maps y las comprobaciones fenológicas sin requerir IA de pago. Otros cultivos conservan
+la validación previa de puntos candidatos; no se les aplican los umbrales de soja.
+Las escenas ya procesadas necesitan una nueva consulta con esta versión para incorporar
+los candidatos. La plantilla anotada del informe ya fue revisada e incorporada al modelo de consulta técnica.
+
+
+En Administración → Integraciones, la tarjeta «Configuración de Copernicus» permite
+mantener Client ID y Client Secret sin editar variables del servidor. Los endpoints
+administrativos `GET /integrations/copernicus/settings` y
+`PUT /integrations/copernicus/settings` solo devuelven el ID y el estado del secreto;
+no devuelven el secreto. El PUT acepta `{client_id, client_secret}`; un secreto vacío
+conserva el existente y la primera configuración exige un secreto. El valor se cifra,
+se normalizan credenciales JSON antiguas y se registra una auditoría sin secretos.
+Los cambios mantienen los parámetros existentes y no cambian OPEN_DATA/SENTINEL_HUB.
+La caché OAuth distingue cada secreto, por lo que una rotación se utiliza en la próxima
+solicitud incluso con varios procesos. Guardar no valida el acceso, no consulta imágenes
+y no repone el cupo de la cuenta. La tarjeta muestra qué proveedor está activo.
+
+
+Al cambiar de Sentinel Hub a OPEN_DATA, una comprobación reciente de la caché antigua
+no evita consultar Earth Search. Las imágenes previas se conservan como respaldo, pero
+el proveedor de su captura se distingue del proveedor de la búsqueda actual. Los errores
+de cuota y los candidatos fallidos de Sentinel Hub no se copian como fallos actuales del
+repositorio público; el aviso de respaldo corresponde a la comprobación pública vigente.
+
+
+Cobertura de nubes OPEN_DATA v3: antes de descargar las nueve bandas, se revisan únicamente
+las ventanas SCL dentro del polígono, hasta `scene_quality_candidates` (12 por defecto).
+Se prioriza una captura con `target_valid_coverage_percentage` (100% por defecto); si no
+existe entre las candidatas, se procesa la de mejor cobertura válida aceptable. La lectura
+se detiene al encontrar una captura completa. Las máscaras, productos y rechazos se
+conservan en caché con bloqueo de volumen compartido. No se interpolan huecos ni se mezclan
+fechas. Una máscara común de validez de bandas evita representar nubes como índices válidos.
+Se conservan las coberturas por índice y la fecha real de captura. El porcentaje completo
+se decide con los conteos reales, sin redondear una cobertura parcial a 100%.
+La selección automática del mapa, historial y análisis respeta `coverage_selected_at`;
+el usuario puede seleccionar otra captura explícitamente. Las capturas anteriores siguen
+almacenadas. Esta política invalida la caché de selección anterior una vez al actualizar.

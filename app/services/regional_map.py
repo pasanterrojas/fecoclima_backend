@@ -321,6 +321,58 @@ def map_variables(stations):
     return result
 
 
+def latest_station_summary(station, reading, reference):
+    from app.services.weather import effective_soil_moisture_unit
+
+    config = station.integration_config or {}
+    inventory = (config.get('sensor_inventory') or {}).get('sensors') or {}
+    pending = (config.get('sensor_capabilities_audit') or {}).get('mapping_pending_fields') or []
+    at = reading.sampled_at if reading else None
+    if at and at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    stale = not at or reference - at > timedelta(minutes=max(60, 3 * (station.expected_interval_minutes or 10)))
+    values, statuses = {}, {}
+    unit = effective_soil_moisture_unit(station)
+    for key, spec in VARIABLES.items():
+        value = getattr(reading, spec['field'], None) if reading else None
+        status = 'AVAILABLE'
+        if inventory.get(spec['field']) in {'not_installed', 'not_integrated'} or spec['field'] in pending:
+            status = 'NOT_REPORTED'
+        elif key in {'soil_moisture', 'soil_tension'} and unit != spec['unit']:
+            status = 'INCOMPATIBLE_UNIT'
+        elif isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value):
+            status = 'NOT_REPORTED'
+        elif not spec['min'] <= value <= spec['max']:
+            status = 'INVALID_DATA'
+        values[key] = value if status == 'AVAILABLE' else None
+        statuses[key] = 'STALE' if status == 'AVAILABLE' and stale else status
+    return {'id': str(station.id), 'name': station.name, 'latitude': station.latitude,
+            'longitude': station.longitude, 'influence_geojson': station_footprint(station),
+            'values': values, 'statuses': statuses, 'coverage_pct': {},
+            'latest_at': at.isoformat() if at else None, 'stale': stale}
+
+
+async def build_latest_snapshot(db, reference):
+    stations = list((await db.scalars(select(Station).where(
+        Station.active.is_(True), Station.deleted_at.is_(None)).order_by(Station.name))).all())
+    readings = list((await db.scalars(select(WeatherReading).where(
+        WeatherReading.station_id.in_([s.id for s in stations]), WeatherReading.sampled_at <= reference
+    ).distinct(WeatherReading.station_id).order_by(
+        WeatherReading.station_id, WeatherReading.sampled_at.desc()))).all()) if stations else []
+    by_station = {row.station_id: row for row in readings}
+    rows = [latest_station_summary(s, by_station.get(s.id), reference) for s in stations]
+    variables = map_variables(rows)
+    for variable in variables:
+        if variable['id'] == 'rain':
+            variable['label'] = 'Lluvia · última lectura'
+        elif variable['id'] == 'et':
+            variable['label'] = 'Evapotranspiración · última lectura'
+    return {'reference_at': reference.isoformat(), 'from': reference.isoformat(), 'window_hours': 0,
+            'stations': rows, 'variables': variables, 'method': 'Última lectura almacenada por estación',
+            'limitations': ['Lecturas atrasadas conservan su fecha; no se presentan como actuales.'],
+            'source_refresh': []}
+
+
 async def build_snapshot(db, reference):
     stations = list(
         (
@@ -453,7 +505,9 @@ def interpolate_region(
     center_lat = np.mean([s["latitude"] for s in eligible])
     scale_x = 111_195 * np.cos(np.radians(center_lat))
     scale_y = 111_195
-    hull = MultiPoint([(s["longitude"] * scale_x, s["latitude"] * scale_y) for s in eligible]).convex_hull
+    network = snapshot.get('network_stations') or eligible
+    network = [s for s in network if s.get('latitude') is not None and s.get('longitude') is not None]
+    hull = MultiPoint([(s["longitude"] * scale_x, s["latitude"] * scale_y) for s in network]).convex_hull
     # Rounded 40 km outer envelope, including collinear station networks.
     envelope = hull.buffer(40_000)
     points_x, points_y = longitudes * scale_x, latitudes * scale_y
@@ -488,6 +542,10 @@ def interpolate_region(
     # Long gaps remain connected but almost transparent; no artificial coverage
     # of the whole country beyond the observed network.
     confidence = np.exp(-0.5 * (nearest / 85_000) ** 2)
+    if snapshot.get('network_stations'):
+        # Keep the regional display connected across the registered network.
+        # This opacity floor is legibility, not a confidence score or a measurement.
+        confidence = 0.4 + 0.6 * confidence
     opacity = np.where(inside, taper * confidence, 0)
     return (values, opacity) if return_opacity else (values, opacity > 1 / 255)
 
