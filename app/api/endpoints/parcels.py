@@ -26,7 +26,7 @@ from app.db.models import (
     Role,
     User,
 )
-from app.schemas.plots import CompileRulePayload, ParcelAnalysisPayload, ParcelPayload, PlotAlertPayload, PlotInterpretPayload
+from app.schemas.plots import ReportPeriodPayload, CompileRulePayload, ParcelAnalysisPayload, ParcelPayload, PlotAlertPayload, PlotInterpretPayload
 from app.services.audit import write_audit
 from app.services.parcel_browser import BrowserParcelActor
 from app.services.geospatial import calculate_influences, coverage_percentage
@@ -691,17 +691,22 @@ async def alert_deliveries(plot_id: UUID, db: DbSession, actor: CurrentUser) -> 
 
 
 @router.post("/analyses/{analysis_id}/reports")
-async def create_plot_report(analysis_id: UUID, db: DbSession, actor: CurrentUser) -> dict:
+async def create_plot_report(analysis_id: UUID, db: DbSession, actor: CurrentUser, payload: ReportPeriodPayload | None = None) -> dict:
     analysis = await _analysis(db, analysis_id, actor)
     from app.services.consultation_model import REVISION
     import hashlib
     import json
     await db.refresh(analysis, with_for_update=True)
+    period = payload.model_dump(mode='json') if payload and payload.start_date else None
+    if period:
+        from datetime import date
+        if payload.end_date > date.today():
+            raise HTTPException(status_code=422, detail='La fecha final no puede estar en el futuro.')
     # A newly selected scene, interpretation or conversation requires a fresh PDF.
     conversations = (await db.scalars(select(PlotConversation).where(
         PlotConversation.analysis_id == analysis.id).order_by(PlotConversation.created_at))).all()
     evidence_key = hashlib.sha256(json.dumps({
-        "context": analysis.context, "interpretations": analysis.agent_results,
+        "context": analysis.context, "interpretations": analysis.agent_results, "general_period": period,
         "conversations": [row.messages for row in conversations],
     }, sort_keys=True, default=str).encode()).hexdigest()
     # Reuse this model's existing work for the same evidence.
@@ -722,7 +727,7 @@ async def create_plot_report(analysis_id: UUID, db: DbSession, actor: CurrentUse
     await db.flush()
     await db.refresh(row)
     await enqueue_unique(db, "PLOT_REPORT", {"report_id": str(row.id), "client_model": True,
-                                             "model_revision": REVISION, "evidence_key": evidence_key}, priority=50)
+                                             "model_revision": REVISION, "evidence_key": evidence_key, "general_period": period}, priority=50)
     return model_dict(row, exclude={"storage_path"})
 
 

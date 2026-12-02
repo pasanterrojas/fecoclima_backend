@@ -38,7 +38,7 @@ from app.services.technical_references import REFERENCE_REVISION, reference_mani
 from app.services.water_balance import build_water_balance
 from app.services.serialization import model_dict
 from app.services.soy_satellite_criteria import enrich_soy_context
-from app.services.soil_tension import soil_tension
+from app.services.soil_tension import latest_tension_observation
 from app.services.alert_engine import select_soil_criterion
 from app.services.soil_measurements import (
     SOIL_TENSION_VARIABLE,
@@ -555,11 +555,16 @@ async def build_plot_analysis(
                 "name": unescape(station.name),
                 "reading": latest_payload,
                 "capabilities": compact_capabilities(capabilities),
+                "water_aggregation": (station.integration_config or {}).get("water_aggregation") or {},
                 "sensor_units": {
                     "soil_moisture_pct": effective_soil_moisture_unit(station),
                     "leaf_sensor_value": str(effective_leaf_sensor_config(station).get("unit") or ("h" if effective_leaf_sensor_config(station).get("mode") == "hours" else "señal")),
                 },
-                "soil_tension": soil_tension(latest_payload.get("soil_moisture_pct") if latest_payload else None, effective_soil_moisture_unit(station)),
+                "soil_tension": latest_tension_observation(
+                    readings, effective_soil_moisture_unit(station), reference=reference,
+                    window_hours=window_hours,
+                    field_state=(capabilities.get('fields', {}).get('soil_moisture_pct') or {}).get('state'),
+                ),
             }
         )
         station_windows[str(station.id)] = rolling_windows(readings, station, reference, window_hours=window_hours)
@@ -677,6 +682,7 @@ async def build_plot_analysis(
         "alert_scale": "six-conditions-v2",
         "calculation_engine": "python",
         "reference_at": reference.isoformat(),
+        "timezone": timezone,
         "plot": {**model_dict(plot, exclude={"deleted_at", "created_by", "producer_document", "browser_session_id", "geometry_key"}), "crop_code": crop.code},
         "crop": {"id": str(crop.id), "code": crop.code, "name": crop.name},
         "station_influences": influences,

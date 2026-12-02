@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 SOURCE = "BORRADOR MODELO -Informe de Consulta Tecnica Realizada.docx"
-REVISION = "consultation-client-model-2026-11-26-v3-designed"
+REVISION = "consultation-client-model-2026-12-02-v9-executive-ten-pages"
 
 # Documentary examples, never a transfer function for actual sensor readings.
 SOIL_REFERENCE = [

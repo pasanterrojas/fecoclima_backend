@@ -55,3 +55,16 @@ class PlotAlertPayload(CompileRulePayload):
 
         compile_rule(self.natural_language)
         return self
+
+
+class ReportPeriodPayload(BaseModel):
+    start_date: date | None = None
+    end_date: date | None = None
+
+    @model_validator(mode='after')
+    def validate_period(self):
+        if bool(self.start_date) != bool(self.end_date):
+            raise ValueError('Indique ambas fechas para el análisis general.')
+        if self.start_date and (self.end_date < self.start_date or (self.end_date - self.start_date).days > 365):
+            raise ValueError('El período debe estar ordenado y no superar 366 días.')
+        return self

@@ -1,0 +1,16 @@
+{
+  "source": "Informe-IA-Raul-Pena-anotado.docx",
+  "reviewed_on": "2026-12-02",
+  "requests": [
+    {"anchor": "image4 + comentario", "request": "Incluir cuadro de parcela y datos identificativos", "implementation": "Metadatos, delimitación geográfica guardada e imágenes de la consulta"},
+    {"anchor": "image6 + comentario", "request": "Incluir cuadro de evidencia meteorológica", "implementation": "Últimas lecturas y tabla de promedio, mínimo, máximo, acumulado y unidad por estación"},
+    {"anchor": "image7 + comentario", "request": "Controlar origen del dato de lluvia", "implementation": "Origen por estación, canal, modo de agregación, ventana exacta y separación de lluvia histórica y prevista"},
+    {"anchor": "image9 + comentario", "request": "Incluir cuadro de reglas evaluadas", "implementation": "Condición, estado, valor observado, evidencia y calidad de datos"},
+    {"anchor": "image13 + comentario", "request": "Incluir cuadro de tensión de humedad", "implementation": "Gráfica de tensión, fecha real, estado atrasado y guía de referencia"},
+    {"anchor": "image10–image15", "request": "Conservar fenología, lluvias y calendario", "implementation": "Calendario completo, etapa actual destacada, gráficas y balance por etapa"},
+    {"anchor": "image16–image22", "request": "Conservar análisis, acciones y pronóstico", "implementation": "Markdown completo, especialistas guardados, guía documental, visita y pronóstico de tres días"},
+    {"anchor": "Observaciones 1", "request": "Análisis general de período definido por el usuario", "implementation": "Fechas opcionales en el informe; histórico adicional separado de la alerta operativa"},
+    {"anchor": "Observaciones 2", "request": "Imprimir, descargar y almacenar como evidencia", "implementation": "PDF persistido, descarga y visor para impresión"}
+  ],
+  "evidence_policy": "Los ejemplos numéricos de las capturas del cliente no sustituyen los datos de la consulta guardada. No se altera la regla publicada ni se convierte porcentaje a centibares."
+}

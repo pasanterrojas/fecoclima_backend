@@ -72,7 +72,8 @@ def test_missing_sensor_does_not_destroy_stage_requirement_or_become_zero():
     assert result["stations"][0]["compared_days"] == 0
     assert any(day["required_mm"] == 6 for day in result["stations"][0]["days"])
     assert all(day["rain_mm"] is None for day in result["stations"][0]["days"])
-    assert "polyline" in water_chart_svg(result)
+    assert "Demanda orientativa" in water_chart_svg(result)
+    assert "Lluvia registrada" not in water_chart_svg(result)
 
 
 def test_stage_comparison_uses_current_phase_and_preserves_incomplete_rain_gap():

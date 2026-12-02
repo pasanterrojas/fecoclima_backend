@@ -36,14 +36,21 @@ async def run() -> None:
                 if not job:
                     await asyncio.sleep(settings.worker_poll_seconds)
                     continue
+                job_id = job.id
                 logger.info("job_started", job_id=str(job.id), job_type=job.job_type, attempt=job.attempts)
                 try:
                     result = await handle_job(db, job)
                     await complete_job(db, job, result)
                     logger.info("job_completed", job_id=str(job.id), result=result)
                 except Exception as exc:
-                    logger.exception("job_failed", job_id=str(job.id), error=str(exc))
-                    await fail_job(db, job, exc)
+                    logger.exception("job_failed", job_id=str(job_id), error=str(exc))
+                    # A handler rollback expires ORM attributes. Reload asynchronously
+                    # before reading attempts or payload in the failure handler.
+                    await db.rollback()
+                    from app.db.models import BackgroundJob
+                    failed_job = await db.get(BackgroundJob, job_id)
+                    if failed_job is not None:
+                        await fail_job(db, failed_job, exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

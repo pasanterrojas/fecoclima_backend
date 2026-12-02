@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse
 from app.api.deps import DbSession
 from app.core.config import settings
 from app.core.security import create_token, decode_token
-from app.schemas.plots import CompileRulePayload, ParcelAnalysisPayload, ParcelPayload, PlotAlertPayload, PlotInterpretPayload
+from app.schemas.plots import ReportPeriodPayload, CompileRulePayload, ParcelAnalysisPayload, ParcelPayload, PlotAlertPayload, PlotInterpretPayload
 from app.services.parcel_browser import BrowserParcelActor, COOKIE_NAME, TOKEN_TYPE, browser_actor, public_payload
 from . import parcels
 
@@ -126,8 +126,8 @@ async def chat_media(analysis_id: UUID, filename: str, request: Request, db: DbS
 
 
 @router.post('/analyses/{analysis_id}/reports')
-async def create_plot_report(analysis_id: UUID, db: DbSession, actor: PublicActor) -> dict:
-    return public_payload(await parcels.create_plot_report(analysis_id=analysis_id, db=db, actor=actor))
+async def create_plot_report(analysis_id: UUID, db: DbSession, actor: PublicActor, payload: ReportPeriodPayload | None = None) -> dict:
+    return public_payload(await parcels.create_plot_report(analysis_id=analysis_id, db=db, actor=actor, payload=payload))
 
 
 @router.get('/reports/{report_id}')

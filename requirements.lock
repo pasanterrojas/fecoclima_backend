@@ -87,3 +87,6 @@ weasyprint==66.0
 webencodings==0.6.1
 websockets==17.4
 zopfli==0.4.3
+
+markdown-it-py==3.0.0
+mdurl==0.1.2

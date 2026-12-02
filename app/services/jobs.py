@@ -179,7 +179,7 @@ async def handle_job(db: AsyncSession, job: BackgroundJob) -> dict[str, Any]:
         return await sync_plot_satellite(db, plot)
     if job.job_type == "PLOT_REPORT":
         from app.services.plot_reporting import generate_plot_report
-        return await generate_plot_report(db, payload["report_id"], client_model=bool(payload.get('client_model')))
+        return await generate_plot_report(db, payload["report_id"], client_model=bool(payload.get('client_model')), general_period=payload.get('general_period'))
     if job.job_type == "REGIONAL_MAP_ANALYSIS":
         from app.services.regional_map import run_regional_analysis
         return await run_regional_analysis(db, job.id)
